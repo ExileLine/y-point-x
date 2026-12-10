@@ -1,0 +1,263 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-10 11:51:49
+# @Author  : yangyuexiong
+# @File    : config.py
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import List, Optional
+from urllib.parse import quote
+
+from loguru import logger
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.enums import Environment
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_ENV = Environment.DEVELOPMENT.value
+ENV_FILE_ENV_VAR = "ENV_FILE"
+ENV_FILE_MAP = {
+    Environment.DEVELOPMENT.value: ".env.development",
+    Environment.TEST.value: ".env.test",
+    Environment.STAGING.value: ".env.staging",
+    Environment.PRODUCTION.value: ".env.production",
+}
+
+
+def normalize_env(env: Optional[str]) -> str:
+    """将环境名称或别名规范化为受支持的配置环境。"""
+    value = (env or "").strip().lower()
+    mapping = {
+        "dev": Environment.DEVELOPMENT.value,
+        "development": Environment.DEVELOPMENT.value,
+        "test": Environment.TEST.value,
+        "testing": Environment.TEST.value,
+        "prod": Environment.PRODUCTION.value,
+        "production": Environment.PRODUCTION.value,
+        "stage": Environment.STAGING.value,
+        "staging": Environment.STAGING.value,
+    }
+    return mapping.get(value, value or DEFAULT_ENV)
+
+
+def resolve_env_files(env_name: str) -> List[Path]:
+    """按优先级装载环境配置，开发者本地配置最后覆盖。"""
+    if env_name not in ENV_FILE_MAP:
+        raise ValueError(f"Unsupported ENV: {env_name}")
+
+    paths: List[Path] = []
+
+    explicit = os.getenv(ENV_FILE_ENV_VAR)
+    if explicit:
+        explicit_path = Path(explicit)
+        if not explicit_path.is_absolute():
+            explicit_path = BASE_DIR / explicit_path
+        if explicit_path.exists():
+            paths.append(explicit_path)
+        else:
+            raise FileNotFoundError(f"{ENV_FILE_ENV_VAR} 指定的文件不存在: {explicit_path}")
+
+    base_env = BASE_DIR / ".env"
+    if base_env.exists():
+        paths.append(base_env)
+
+    env_specific = BASE_DIR / ENV_FILE_MAP[env_name]
+    if env_specific.exists():
+        paths.append(env_specific)
+
+    local_env = BASE_DIR / ".env.development.local"
+    if env_name == Environment.DEVELOPMENT.value and local_env.exists():
+        paths.append(local_env)
+
+    if paths:
+        return paths
+
+    raise FileNotFoundError(f"未找到配置文件，请创建 {ENV_FILE_MAP.get(env_name)} 或设置 {ENV_FILE_ENV_VAR}")
+
+
+BASE_SETTINGS_CONFIG = SettingsConfigDict(env_file_encoding="utf-8", case_sensitive=False, extra="ignore")
+
+
+class BaseConfig(BaseSettings):
+    model_config = BASE_SETTINGS_CONFIG
+
+    DOCS_TITLE: str = "y-point-x"
+    DOCS_DESCRIPTION: str = "description"
+    DOCS_SUMMARY: str = "I hope every day is fulfilling, and everything follows best practices."
+    DOCS_VERSION: str = "1.0.0"
+    DOCS_OPENAPI_URL: str = "/api/v1/openapi.json"
+    DOCS_ENABLE: bool = True
+
+    APP_NAME: str = "y-point-x"
+    ENV: str = "development"
+    DB_BACKEND: str = "sqlite"
+    SECRET_KEY: str = "change-me"
+    DEBUG: bool = True
+    RUN_HOST: str = "0.0.0.0"
+    RUN_PORT: int = 8000
+
+    ALLOW_ORIGINS: list[str] = ["*"]
+    ALLOW_CREDENTIALS: bool = False
+    ALLOW_METHODS: list[str] = ["*"]
+    ALLOW_HEADERS: list[str] = ["*"]
+
+    MYSQL_HOSTNAME: str = "127.0.0.1"
+    MYSQL_USERNAME: str = "root"
+    MYSQL_PASSWORD: str = "password"
+    MYSQL_PORT: int = 3306
+    MYSQL_DATABASE: str = "y_point_x"
+
+    POSTGRESQL_HOSTNAME: str = "127.0.0.1"
+    POSTGRESQL_USERNAME: str = "postgres"
+    POSTGRESQL_PASSWORD: str = "password"
+    POSTGRESQL_PORT: int = 5432
+    POSTGRESQL_DATABASE: str = "y_point_x"
+
+    SQLITE_DATABASE: str = "y_point_x.db"
+
+    REDIS_HOST: str = "127.0.0.1"
+    REDIS_PORT: int = 6379
+    REDIS_PWD: str = ""
+    REDIS_DB: int = 0
+    REDIS_ENABLED: bool = False
+    DECODE_RESPONSES: bool = True
+    CELERY_BROKER_URL: Optional[str] = None
+    CELERY_RESULT_BACKEND: Optional[str] = None
+    CELERY_TASK_QUEUE: str = "y_point_x_task_queue"
+
+    SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
+
+    SCHEDULER_ENABLED: bool = False
+    SCHEDULER_LOCK_TTL: int = 60
+    SCHEDULER_LOCK_FILE: Optional[str] = None
+
+    @property
+    def ENV_NAME(self) -> str:
+        """返回当前环境的规范名称。"""
+        return normalize_env(self.ENV)
+
+    @property
+    def IS_DEV(self) -> bool:
+        """判断当前是否为开发环境。"""
+        return self.ENV_NAME == Environment.DEVELOPMENT
+
+    @property
+    def IS_TEST(self) -> bool:
+        """判断当前是否为测试环境。"""
+        return self.ENV_NAME == Environment.TEST
+
+    @property
+    def IS_PROD(self) -> bool:
+        """判断当前是否为生产环境。"""
+        return self.ENV_NAME == Environment.PRODUCTION
+
+    @property
+    def IS_STAGING(self) -> bool:
+        """判断当前是否为预发布环境。"""
+        return self.ENV_NAME == Environment.STAGING
+
+    @property
+    def MASK_SENSITIVE_HEADERS(self) -> bool:
+        """判断当前环境是否需要屏蔽敏感请求头。"""
+        return True
+
+    @property
+    def redis_url(self) -> str:
+        """构建包含解码选项的 Redis 连接地址。"""
+        auth = f":{quote(self.REDIS_PWD, safe='')}@" if self.REDIS_PWD else ""
+        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}?decode_responses={self.DECODE_RESPONSES}"
+
+    @property
+    def redis_transport_url(self) -> str:
+        """构建供任务传输层使用的 Redis 连接地址。"""
+        auth = f":{quote(self.REDIS_PWD, safe='')}@" if self.REDIS_PWD else ""
+        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
+
+    @property
+    def celery_broker_url(self) -> str:
+        """返回显式配置或基于 Redis 的任务代理地址。"""
+        return self.CELERY_BROKER_URL or self.redis_transport_url
+
+    @property
+    def celery_result_backend(self) -> str:
+        """返回显式配置或基于 Redis 的任务结果存储地址。"""
+        return self.CELERY_RESULT_BACKEND or self.redis_transport_url
+
+    @property
+    def mysql_url(self) -> str:
+        """Mysql连接(同步)"""
+        return "mysql://{}:{}@{}:{}/{}".format(
+            self.MYSQL_USERNAME,
+            quote(self.MYSQL_PASSWORD, safe=""),
+            self.MYSQL_HOSTNAME,
+            self.MYSQL_PORT,
+            self.MYSQL_DATABASE,
+        )
+
+    @property
+    def mysql_async_url(self) -> str:
+        """Mysql连接(异步)"""
+        return "mysql+asyncmy://{}:{}@{}:{}/{}".format(
+            self.MYSQL_USERNAME,
+            quote(self.MYSQL_PASSWORD, safe=""),
+            self.MYSQL_HOSTNAME,
+            self.MYSQL_PORT,
+            self.MYSQL_DATABASE,
+        )
+
+    @property
+    def pg_url(self) -> str:
+        """PostgreSQL(同步)"""
+        return "postgres://{}:{}@{}:{}/{}".format(
+            self.POSTGRESQL_USERNAME,
+            quote(self.POSTGRESQL_PASSWORD, safe=""),
+            self.POSTGRESQL_HOSTNAME,
+            self.POSTGRESQL_PORT,
+            self.POSTGRESQL_DATABASE,
+        )
+
+    @property
+    def pg_async_url(self) -> str:
+        """PostgreSQL(异步)"""
+        return "postgresql+asyncpg://{}:{}@{}:{}/{}".format(
+            self.POSTGRESQL_USERNAME,
+            quote(self.POSTGRESQL_PASSWORD, safe=""),
+            self.POSTGRESQL_HOSTNAME,
+            self.POSTGRESQL_PORT,
+            self.POSTGRESQL_DATABASE,
+        )
+
+    @property
+    def sqlite_async_url(self) -> str:
+        """sqlite(异步)"""
+        if self.SQLITE_DATABASE == ":memory:":
+            return "sqlite+aiosqlite:///:memory:"
+        path = Path(self.SQLITE_DATABASE).expanduser()
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        return f"sqlite+aiosqlite:///{path}"
+
+    @property
+    def database_url(self) -> str:
+        """数据库连接"""
+        backend = (self.DB_BACKEND or "mysql").lower()
+        if backend == "mysql":
+            return self.mysql_async_url
+        if backend in {"postgres", "postgresql"}:
+            return self.pg_async_url
+        if backend == "sqlite":
+            return self.sqlite_async_url
+        raise ValueError(f"Unsupported DB_BACKEND: {self.DB_BACKEND}")
+
+
+@lru_cache
+def get_config(env: Optional[str] = None) -> BaseConfig:
+    """按环境和本地覆盖文件加载并缓存应用配置。"""
+    fast_api_env = normalize_env(env or os.getenv("FAST_API_ENV", DEFAULT_ENV))
+    env_files = resolve_env_files(fast_api_env)
+    logger.info(f"加载配置: env={fast_api_env}, files={[str(p) for p in env_files]}")
+    conf = BaseConfig(_env_file=[str(p) for p in env_files])
+    if conf.ENV_NAME != fast_api_env:
+        logger.warning(f"ENV 不一致：FAST_API_ENV={fast_api_env}, 配置 ENV={conf.ENV_NAME}")
+    return conf

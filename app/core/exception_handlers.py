@@ -1,0 +1,74 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-10 11:51:49
+# @Author  : yangyuexiong
+# @File    : exception_handlers.py
+
+from typing import Any, Optional
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from loguru import logger
+from starlette.exceptions import HTTPException
+
+from app.core.custom_exception import CustomException
+
+
+def register_exception_handlers(app: FastAPI, debug: bool):
+    """注册全局异常处理"""
+
+    def _get_request_id(request: Request) -> Optional[str]:
+        """从请求状态或请求头提取关联请求标识。"""
+        return getattr(request.state, "request_id", None) or request.headers.get("x-request-id")
+
+    def _build_response(*, code: int, message: str, http_status: int, data: Any = None, request_id: Optional[str] = None) -> JSONResponse:
+        """构建携带业务码和可选请求标识的异常响应。"""
+        content = {
+            "code": code,
+            "message": message,
+            "data": data,
+        }
+        if data is None:
+            content.pop("data")
+        if request_id:
+            content["request_id"] = request_id
+        return JSONResponse(status_code=http_status, content=content)
+
+    @app.exception_handler(CustomException)
+    async def custom_exception_handler(request: Request, exc: CustomException):
+        """将业务异常转换为统一响应并保留其 HTTP 状态。"""
+        request_id = _get_request_id(request)
+        logger.bind(request_id=request_id).warning(f"CustomException: {exc.detail}")
+        return _build_response(code=exc.custom_code, message=str(exc.detail), http_status=exc.status_code, data=exc.data, request_id=request_id)
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(request: Request, exc: HTTPException):
+        """将 HTTP 异常转换为统一错误响应。"""
+        request_id = _get_request_id(request)
+        logger.bind(request_id=request_id).info(f"HTTPException: {exc.detail}")
+        return _build_response(code=exc.status_code, message=str(exc.detail), http_status=exc.status_code, request_id=request_id)
+
+    @app.exception_handler(Exception)
+    async def base_exception_handler(request: Request, exc: Exception):
+        """记录未处理异常，并按调试配置决定是否返回详情。"""
+        request_id = _get_request_id(request)
+        logger.bind(request_id=request_id).exception("Unhandled exception")
+        data = [str(exc)] if debug else None
+        return _build_response(code=500, message="服务器内部错误", http_status=500, data=data, request_id=request_id)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        """将请求参数校验失败转换为统一错误响应。"""
+        request_id = _get_request_id(request)
+        error_messages = []
+        if debug:
+            for error in exc.errors():
+                error_messages.append(
+                    {
+                        "type": "validation_error",
+                        "msg": error.get("msg"),
+                        "loc": list(error.get("loc")),
+                        "error_type": error.get("type"),
+                    },
+                )
+        return _build_response(code=400, message="缺少必要的参数，参数类型错误", http_status=400, data=error_messages if debug else None, request_id=request_id)

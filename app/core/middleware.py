@@ -1,0 +1,212 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-10 11:51:49
+# @Author  : yangyuexiong
+# @File    : middleware.py
+
+import json
+import time
+from typing import Iterable, Optional, Union
+from urllib.parse import parse_qs, parse_qsl, urlencode
+
+import shortuuid
+from loguru import logger
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+
+SENSITIVE_FIELDS = {
+    "bearertoken",
+    "currentpassword",
+    "newpassword",
+    "oldpassword",
+    "passwordconfirmation",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "secretkey",
+    "clientsecret",
+    "token",
+    "accesstoken",
+    "refreshtoken",
+    "apikey",
+    "authorization",
+    "cookie",
+    "sessionid",
+    "credential",
+}
+
+
+def _is_sensitive_field(key: str, sensitive_headers: set) -> bool:
+    """根据字段名判断是否需要隐藏密码或凭据信息。"""
+    normalized = "".join(char for char in key.lower() if char.isalnum())
+    return normalized in SENSITIVE_FIELDS or normalized in {"".join(char for char in header if char.isalnum()) for header in sensitive_headers}
+
+
+def _mask_fields(value, sensitive_headers: set):
+    """递归屏蔽字典和列表中的敏感字段值。"""
+    if isinstance(value, dict):
+        return {key: "***" if _is_sensitive_field(str(key), sensitive_headers) else _mask_fields(item, sensitive_headers) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_fields(item, sensitive_headers) for item in value]
+    return value
+
+
+def _decode_headers(raw_headers) -> dict:
+    """将 ASGI 字节请求头转换为字符串字典。"""
+    return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers}
+
+
+def _mask_headers(headers: dict, sensitive_headers: set, mask: bool) -> dict:
+    # 兼容旧参数，敏感头在所有环境中均需脱敏。
+    """按敏感请求头名单隐藏日志中的凭据。"""
+    return {k: ("***" if _is_sensitive_field(k, sensitive_headers) else v) for k, v in headers.items()}
+
+
+def _parse_header_list(value: Union[str, Iterable[str], None]) -> set:
+    """将逗号分隔的请求头名单解析为小写集合。"""
+    if not value:
+        return set()
+    if isinstance(value, str):
+        return {h.strip().lower() for h in value.split(",") if h.strip()}
+    return {str(h).strip().lower() for h in value if str(h).strip()}
+
+
+def _get_client_ip(headers: dict, client) -> str:
+    """从代理请求头或连接信息提取客户端地址。"""
+    xff = headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    if client:
+        return client[0]
+    return "0.0.0.0"
+
+
+class RequestLoggingMiddleware:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        log_headers: bool = False,
+        log_body: bool = False,
+        max_body_size: int = 1024 * 1024,
+        exclude_paths: Optional[Iterable[str]] = None,
+        sensitive_headers: Union[str, Iterable[str], None] = None,
+        mask_sensitive_headers: bool = True,
+    ):
+        """加载日志排除规则、请求体限制和敏感信息屏蔽配置。"""
+        self.app = app
+        self.log_headers = log_headers
+        self.log_body = log_body
+        self.max_body_size = max_body_size
+        self.exclude_paths = set(exclude_paths or [])
+        self.sensitive_headers = _parse_header_list(sensitive_headers)
+        self.mask_sensitive_headers = mask_sensitive_headers
+
+    def _is_excluded(self, path: str) -> bool:
+        """判断请求路径是否命中日志排除路径或前缀。"""
+        for p in self.exclude_paths:
+            if p.endswith("*") and path.startswith(p[:-1]):
+                return True
+            if path == p:
+                return True
+        return False
+
+    def _should_read_body(self, method: str, headers: dict) -> bool:
+        """按方法、媒体类型和长度判断是否读取请求体用于日志。"""
+        if not self.log_body:
+            return False
+        if method in {"GET", "HEAD", "OPTIONS"}:
+            return False
+        content_type = headers.get("content-type", "").lower()
+        if content_type.startswith("multipart/form-data"):
+            return False
+        try:
+            content_length = int(headers.get("content-length", "0") or 0)
+        except ValueError:
+            return False
+        if content_length <= 0 or content_length > self.max_body_size:
+            return False
+        return True
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        """记录请求与响应信息，并按配置截断和脱敏日志内容。"""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if self._is_excluded(path):
+            await self.app(scope, receive, send)
+            return
+
+        start = time.perf_counter()
+        headers = _decode_headers(scope.get("headers", []))
+        method = scope.get("method", "")
+        query_string = scope.get("query_string", b"").decode(errors="replace")
+        client = scope.get("client")
+        request_id = headers.get("x-request-id") or headers.get("x-log-uuid") or shortuuid.uuid()
+        scope.setdefault("state", {})["request_id"] = request_id
+
+        body = bytearray()
+        capture_body = self._should_read_body(method, headers)
+        complete = False
+
+        async def receive_wrapper():
+            """在下游消费时记录有界副本，逐块原样转发请求。"""
+            nonlocal complete, capture_body
+            message = await receive()
+            if capture_body and message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) <= self.max_body_size:
+                    body.extend(chunk)
+                    complete = not message.get("more_body", False)
+                else:
+                    body.clear()
+                    capture_body = False
+            return message
+
+        status_code = None
+        response_headers = []
+
+        async def send_wrapper(message):
+            """截获响应状态供日志使用，并继续发送原始响应消息。"""
+            nonlocal status_code, response_headers
+            if message["type"] == "http.response.start":
+                status_code = message.get("status")
+                response_headers = list(message.get("headers", []))
+                process_time = time.perf_counter() - start
+                response_headers.append((b"x-process-time", f"{process_time:.6f}".encode()))
+                if not any(k.lower() == b"x-request-id" for k, _ in response_headers):
+                    response_headers.append((b"x-request-id", request_id.encode()))
+                message["headers"] = response_headers
+            await send(message)
+
+        try:
+            await self.app(scope, receive_wrapper, send_wrapper)
+        except Exception:
+            logger.exception("请求处理异常")
+            raise
+        finally:
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            query_params = parse_qsl(query_string, keep_blank_values=True)
+            masked_query = urlencode([(key, "***" if _is_sensitive_field(key, self.sensitive_headers) else value) for key, value in query_params])
+            full_path = f"{path}?{masked_query}" if query_string else path
+            ip = _get_client_ip(headers, client)
+            logger.info(f"{method} {full_path} {status_code} {elapsed_ms:.2f}ms ip={ip} rid={request_id}")
+            if self.log_headers:
+                logger.info("headers: {}", _mask_headers(headers, self.sensitive_headers, self.mask_sensitive_headers))
+            if complete and body:
+                content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if content_type == "application/json" or content_type.endswith("+json"):
+                    try:
+                        body_data = _mask_fields(json.loads(body), self.sensitive_headers)
+                    except (ValueError, UnicodeDecodeError):
+                        body_data = "[invalid JSON omitted]"
+                elif content_type == "application/x-www-form-urlencoded":
+                    body_data = _mask_fields(parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True), self.sensitive_headers)
+                else:
+                    body_data = "[body omitted]"
+                logger.info("body: {}", body_data)
+
+
+MyMiddleware = RequestLoggingMiddleware

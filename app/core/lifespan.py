@@ -1,0 +1,131 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-10 11:51:49
+# @Author  : yangyuexiong
+# @File    : lifespan.py
+
+import datetime
+import os
+import platform
+import threading
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from loguru import logger
+
+from app.core.config import get_config, normalize_env
+from app.core.enums import Environment
+from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
+from app.db.session import close_db, init_db
+from app.tasks.scheduler import scheduler_init, scheduler_shutdown
+
+project_config = get_config()
+
+
+def _log_startup_info() -> None:
+    """记录应用启动时的环境、进程和线程信息。"""
+    fast_api_env = os.getenv("FAST_API_ENV", "development")
+    logger.info(">>> startup")
+    logger.info("<" + "-" * 66 + ">")
+    logger.info(f"时间: {datetime.datetime.now()}")
+    logger.info(f"操作系统: {platform.system()}")
+    logger.info(f"项目路径: {os.getcwd()}")
+    logger.info(f"当前环境: {fast_api_env} (config: {project_config.ENV})")
+    logger.info(f"父进程id: {os.getppid()}")
+    logger.info(f"子进程id: {os.getpid()}")
+    logger.info(f"线程id: {threading.get_ident()}")
+    logger.info("<" + "-" * 66 + ">")
+
+
+async def _init_db() -> None:
+    """初始化数据库连接池并检查迁移结构。"""
+    logger.info(">>> 数据库连接池初始化")
+    await init_db()
+
+
+async def _init_redis() -> None:
+    """初始化 Redis 连接池并记录连接状态。"""
+    logger.info(">>> Redis连接池初始化")
+    pool = await create_redis_connection_pool()
+    await pool.ping()
+    logger.info(">>> Redis 连接池初始化完成")
+
+
+async def _init_scheduler() -> None:
+    """加载并启动定时任务调度器。"""
+    started = await scheduler_init(project_config)
+    if started:
+        logger.info(">>> 定时任务初始化完成（已获取调度锁）")
+    else:
+        logger.info(">>> 定时任务跳过启动（由其他进程持有调度锁）")
+
+
+async def _shutdown_scheduler() -> None:
+    """关闭已启动的调度器并释放调度锁。"""
+    try:
+        await scheduler_shutdown()
+        logger.info(">>> 定时任务已关闭")
+    except Exception:
+        logger.exception(">>> 定时任务关闭失败")
+
+
+async def _shutdown_redis() -> None:
+    """关闭 Redis 连接池并记录关闭异常。"""
+    try:
+        await close_redis_connection_pool()
+        logger.info(">>> Redis 连接池已关闭")
+    except Exception:
+        logger.exception(">>> Redis 连接池关闭失败")
+
+
+async def _shutdown_db() -> None:
+    """关闭数据库连接池并记录关闭异常。"""
+    try:
+        await close_db()
+        logger.info(">>> 数据库连接已关闭")
+    except Exception:
+        logger.exception(">>> 数据库连接关闭失败")
+
+
+async def startup_event(app: FastAPI) -> None:
+    """应用启动事件"""
+
+    _log_startup_info()
+    logger.info(f">>> Config初始化: {project_config.ENV}")
+
+    protected = {Environment.PRODUCTION, Environment.STAGING}
+    if protected.intersection((project_config.ENV_NAME, normalize_env(os.getenv("FAST_API_ENV")))) and len(project_config.SECRET_KEY.strip()) < 32:
+        raise RuntimeError("生产和预发布环境必须配置至少 32 字符的 SECRET_KEY")
+
+    try:
+        app.state.project_config = project_config.model_dump()
+        await _init_db()
+        if project_config.REDIS_ENABLED:
+            await _init_redis()
+        if project_config.SCHEDULER_ENABLED:
+            await _init_scheduler()
+    except Exception:
+        logger.exception("应用启动失败，开始回收资源")
+        await _shutdown_scheduler()
+        await _shutdown_redis()
+        await _shutdown_db()
+        raise
+
+
+async def shutdown_event(app: FastAPI) -> None:
+    """应用关闭事件"""
+
+    logger.info(">>> shutdown")
+    await _shutdown_scheduler()
+    await _shutdown_redis()
+    await _shutdown_db()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """应用生命周期"""
+
+    await startup_event(app)
+    try:
+        yield
+    finally:
+        await shutdown_event(app)
