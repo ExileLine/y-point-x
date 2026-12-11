@@ -10,13 +10,16 @@ import {
   Popover,
   Progress,
   Select,
+  Skeleton,
   Space,
   Spin,
   Tag,
   Tooltip,
 } from "antd";
 import {
+  Activity,
   ArrowDown,
+  ArrowUp,
   BookOpen,
   Bot,
   Brain,
@@ -43,7 +46,6 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Send,
   ShieldAlert,
   Sparkles,
   Square,
@@ -55,7 +57,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { type ComponentRef, Fragment, type ReactNode, type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentRef, Fragment, isValidElement, type ReactNode, type UIEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { useSearchParams } from "react-router-dom";
 import remarkGfm from "remark-gfm";
@@ -97,7 +99,9 @@ import {
   type TurnUsageMetrics,
   type UploadedAttachment,
 } from "../api";
+import { BrandLogo } from "../components/BrandLogo";
 import { StatusBadge } from "../components/StatusBadge";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 function formatDurationMs(ms: number | undefined): string {
   const val = Math.max(0, Math.round(ms || 0));
@@ -361,6 +365,58 @@ function injectCitationLinks(markdown: string, citations: KbCitationItem[]): str
     .join("");
 }
 
+function MarkdownCodeBlock({ language, codeText }: { language: string; codeText: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    const ok = await copyToClipboard(codeText);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  return (
+    <div className="yp-code-block">
+      <div className="yp-code-header">
+        <span className="yp-mono">{language || "code"}</span>
+        <button
+          type="button"
+          className={`yp-code-copy-btn${copied ? " copied" : ""}`}
+          onClick={() => void handleCopy()}
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <pre>
+        <code>{codeText}</code>
+      </pre>
+    </div>
+  );
+}
+
+const WELCOME_STARTERS = [
+  {
+    title: "多 Agent 协同分析",
+    desc: "拆解复杂目标并调度专家子 Agent 协同输出方案",
+    prompt: "请帮我把「高并发服务架构升级」拆解为架构设计、风险排查与落地里程碑，按需调度专家协同给出完整方案。",
+    icon: GitBranch,
+  },
+  {
+    title: "知识库检索与溯源",
+    desc: "混合召回已入库文档并附带原文段落引用",
+    prompt: "请检索知识库中的核心技术文档，提炼关键架构设计要点并标注对应章节出处。",
+    icon: BookOpen,
+  },
+  {
+    title: "代码与接口评审",
+    desc: "从并发安全、性能瓶颈与可维护性给出建议",
+    prompt: "请帮我梳理一份高并发后端 API 的代码评审清单，重点覆盖幂等性、数据库索引与流式超时治理。",
+    icon: Sparkles,
+  },
+];
+
 function MarkdownWithCitations({
   content,
   citations,
@@ -385,6 +441,15 @@ function MarkdownWithCitations({
       remarkPlugins={[remarkGfm]}
       urlTransform={(url) => (url.startsWith("#yp-cite-") ? url : url)}
       components={{
+        pre: ({ children }) => {
+          if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
+            const cls = children.props.className || "";
+            const match = /language-([^\s]+)/.exec(cls);
+            const rawText = String(children.props.children ?? "").replace(/\n$/, "");
+            return <MarkdownCodeBlock language={match?.[1] || ""} codeText={rawText} />;
+          }
+          return <pre>{children}</pre>;
+        },
         a: ({ href, children, ...rest }) => {
           if (href && href.startsWith("#yp-cite-")) {
             const idx = Number(href.slice("#yp-cite-".length));
@@ -1153,6 +1218,9 @@ export default function ChatPage() {
   const loadingOlderMessagesRef = useRef<boolean>(false);
   const isPrependingMessagesRef = useRef<boolean>(false);
   const sessionReadyForTopLoadRef = useRef<boolean>(false);
+  const [loadingSessionDetail, setLoadingSessionDetail] = useState(false);
+  const [mobileRailOpen, setMobileRailOpen] = useState(false);
+  const debouncedSessionSearch = useDebouncedValue(sessionSearch, 300);
   const [editingSessionUid, setEditingSessionUid] = useState<string | null>(null);
   const [editingSessionTitle, setEditingSessionTitle] = useState<string>("");
   const [renamingSession, setRenamingSession] = useState(false);
@@ -1165,6 +1233,10 @@ export default function ChatPage() {
   });
 
   const toggleSessionRail = () => {
+    if (typeof window !== "undefined" && window.innerWidth < 768) {
+      setMobileRailOpen((prev) => !prev);
+      return;
+    }
     setSessionRailCollapsed((prev) => {
       const next = !prev;
       try {
@@ -1314,11 +1386,24 @@ export default function ChatPage() {
 
   const loadSessionDetail = useCallback(async (uid: string) => {
     sessionReadyForTopLoadRef.current = false;
-    const detail = await request<SessionDetail>(`/api/v1/sessions/${uid}?message_limit=50`);
-    setSessionDetail(detail);
-    setSelectedAgentUid(detail.default_agent_uid);
-    return detail;
+    setLoadingSessionDetail(true);
+    try {
+      const detail = await request<SessionDetail>(`/api/v1/sessions/${uid}?message_limit=50`);
+      setSessionDetail(detail);
+      setSelectedAgentUid(detail.default_agent_uid);
+      return detail;
+    } finally {
+      setLoadingSessionDetail(false);
+    }
   }, []);
+
+  useEffect(() => {
+    const trimmed = debouncedSessionSearch.trim();
+    if (trimmed !== appliedSessionSearchRef.current) {
+      appliedSessionSearchRef.current = trimmed;
+      void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: trimmed });
+    }
+  }, [debouncedSessionSearch, loadSessions]);
 
   const handleLoadOlderMessages = useCallback(async () => {
     if (
@@ -1512,6 +1597,7 @@ export default function ChatPage() {
         }),
       });
       await loadSessions();
+      setMobileRailOpen(false);
       setCurrentSessionUid(created.session_uid);
       setSearchParams({ session: created.session_uid });
       setPendingUserMsg(null);
@@ -1583,6 +1669,7 @@ export default function ChatPage() {
 
   const handleSelectSession = async (uid: string) => {
     abortRef.current?.abort();
+    setMobileRailOpen(false);
     setCurrentSessionUid(uid);
     setSearchParams({ session: uid });
     setPendingUserMsg(null);
@@ -2147,180 +2234,197 @@ export default function ChatPage() {
     </div>
   );
 
+  const sessionRailInner = (
+    <>
+      <div className="yp-session-rail-top">
+        <Button type="primary" block icon={<Plus size={15} />} onClick={handleCreateSession}>
+          新建对话
+        </Button>
+        <Select
+          allowClear
+          showSearch
+          size="small"
+          placeholder="按归属 Agent 筛选"
+          optionFilterProp="label"
+          filterOption={(input, option) =>
+            (option?.searchText || "").includes(input.trim().toLowerCase())
+          }
+          value={sessionAgentFilter}
+          onChange={(val) => {
+            setSessionAgentFilter(val);
+            sessionAgentFilterRef.current = val;
+            void loadSessions({ page: 1, agentUid: val, q: appliedSessionSearchRef.current });
+          }}
+          options={agents.map((a) => ({
+            value: a.agent_uid,
+            label: a.is_default ? `${a.name}（默认）` : a.name,
+            searchText: `${a.name} ${a.code} ${a.is_default ? "默认" : ""}`.toLowerCase(),
+          }))}
+        />
+        <Input.Search
+          allowClear
+          size="small"
+          placeholder="搜索对话标题"
+          value={sessionSearch}
+          onChange={(e) => {
+            const v = e.target.value;
+            setSessionSearch(v);
+            if (!v.trim() && appliedSessionSearchRef.current) {
+              appliedSessionSearchRef.current = "";
+              void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: "" });
+            }
+          }}
+          onSearch={(v) => {
+            const clean = v.trim();
+            appliedSessionSearchRef.current = clean;
+            void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: clean });
+          }}
+        />
+      </div>
+      <div className="yp-session-list" onScroll={handleSessionListScroll}>
+        {filteredSessions.length === 0 ? (
+          <Empty description="暂无会话" image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: 48 }} />
+        ) : (
+          filteredSessions.map((s) => {
+            const isEditing = editingSessionUid === s.session_uid;
+            return (
+              <div
+                key={s.session_uid}
+                className={`yp-session-item${s.session_uid === currentSessionUid ? " active" : ""}`}
+                onClick={() => {
+                  if (!isEditing) {
+                    handleSelectSession(s.session_uid);
+                  }
+                }}
+              >
+                <div className="yp-session-item-head">
+                  <span className={`yp-session-agent-badge${s.default_agent_is_default ? " is-default" : ""}`}>
+                    <Bot size={11} />
+                    <span>{s.default_agent_name}</span>
+                  </span>
+                  <div className="yp-session-item-actions" onClick={(ev) => ev.stopPropagation()}>
+                    <Tooltip title="编辑对话名称">
+                      <Button
+                        type="text"
+                        size="small"
+                        aria-label="编辑对话名称"
+                        icon={<Pencil size={12} />}
+                        onClick={() => startRenameSession(s)}
+                      />
+                    </Tooltip>
+                    <Tooltip title="删除会话">
+                      <Button
+                        type="text"
+                        size="small"
+                        aria-label="删除会话"
+                        icon={<Trash2 size={12} />}
+                        onClick={() => handleDeleteSession(s.session_uid)}
+                      />
+                    </Tooltip>
+                  </div>
+                </div>
+
+                {isEditing ? (
+                  <div className="yp-session-edit-row" onClick={(ev) => ev.stopPropagation()}>
+                    <Input
+                      size="small"
+                      autoFocus
+                      maxLength={120}
+                      value={editingSessionTitle}
+                      disabled={renamingSession}
+                      onChange={(e) => setEditingSessionTitle(e.target.value)}
+                      onPressEnter={() => commitRenameSession(s.session_uid)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.stopPropagation();
+                          cancelRenameSession();
+                        }
+                      }}
+                    />
+                    <Tooltip title="保存">
+                      <Button
+                        type="text"
+                        size="small"
+                        aria-label="保存对话名称"
+                        loading={renamingSession}
+                        icon={<Check size={13} />}
+                        onClick={() => commitRenameSession(s.session_uid)}
+                      />
+                    </Tooltip>
+                    <Tooltip title="取消">
+                      <Button
+                        type="text"
+                        size="small"
+                        aria-label="取消编辑"
+                        disabled={renamingSession}
+                        icon={<X size={13} />}
+                        onClick={cancelRenameSession}
+                      />
+                    </Tooltip>
+                  </div>
+                ) : (
+                  <div
+                    className="yp-session-title"
+                    title={s.title || "未命名对话"}
+                    onDoubleClick={(ev) => {
+                      ev.stopPropagation();
+                      startRenameSession(s);
+                    }}
+                  >
+                    {s.title || "未命名对话"}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+        {loadingMoreSessions ? (
+          <div style={{ padding: "10px 4px 12px", textAlign: "center", fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+            <Space size={6}>
+              <Spin size="small" />
+              <span>正在加载更多会话…</span>
+            </Space>
+          </div>
+        ) : sessionsHasMore ? (
+          <div style={{ padding: "8px 4px 12px", textAlign: "center" }}>
+            <Button
+              size="small"
+              type="text"
+              style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}
+              onClick={handleLoadMoreSessions}
+            >
+              向下滚动加载更多（{sessions.length}/{sessionsTotal}）
+            </Button>
+          </div>
+        ) : sessions.length >= 20 ? (
+          <div style={{ padding: "8px 4px 12px", textAlign: "center", fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+            已加载全部 {sessionsTotal} 条会话
+          </div>
+        ) : null}
+      </div>
+    </>
+  );
+
   return (
     <div className="yp-chat-layout">
       <aside className={`yp-session-rail${sessionRailCollapsed ? " collapsed" : ""}`} aria-label="会话列表">
-        <div className="yp-session-rail-top">
-          <Button type="primary" block icon={<Plus size={15} />} onClick={handleCreateSession}>
-            新建对话
-          </Button>
-          <Select
-            allowClear
-            showSearch
-            size="small"
-            placeholder="按归属 Agent 筛选"
-            optionFilterProp="label"
-            filterOption={(input, option) =>
-              (option?.searchText || "").includes(input.trim().toLowerCase())
-            }
-            value={sessionAgentFilter}
-            onChange={(val) => {
-              setSessionAgentFilter(val);
-              sessionAgentFilterRef.current = val;
-              void loadSessions({ page: 1, agentUid: val, q: appliedSessionSearchRef.current });
-            }}
-            options={agents.map((a) => ({
-              value: a.agent_uid,
-              label: a.is_default ? `${a.name}（默认）` : a.name,
-              searchText: `${a.name} ${a.code} ${a.is_default ? "默认" : ""}`.toLowerCase(),
-            }))}
-          />
-          <Input.Search
-            allowClear
-            size="small"
-            placeholder="搜索对话标题"
-            value={sessionSearch}
-            onChange={(e) => {
-              const v = e.target.value;
-              setSessionSearch(v);
-              if (!v.trim() && appliedSessionSearchRef.current) {
-                appliedSessionSearchRef.current = "";
-                void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: "" });
-              }
-            }}
-            onSearch={(v) => {
-              const clean = v.trim();
-              appliedSessionSearchRef.current = clean;
-              void loadSessions({ page: 1, agentUid: sessionAgentFilterRef.current, q: clean });
-            }}
-          />
-        </div>
-        <div className="yp-session-list" onScroll={handleSessionListScroll}>
-          {filteredSessions.length === 0 ? (
-            <Empty description="暂无会话" image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: 48 }} />
-          ) : (
-            filteredSessions.map((s) => {
-              const isEditing = editingSessionUid === s.session_uid;
-              return (
-                <div
-                  key={s.session_uid}
-                  className={`yp-session-item${s.session_uid === currentSessionUid ? " active" : ""}`}
-                  onClick={() => {
-                    if (!isEditing) {
-                      handleSelectSession(s.session_uid);
-                    }
-                  }}
-                >
-                  <div className="yp-session-item-head">
-                    <span className={`yp-session-agent-badge${s.default_agent_is_default ? " is-default" : ""}`}>
-                      <Bot size={11} />
-                      <span>{s.default_agent_name}</span>
-                    </span>
-                    <div className="yp-session-item-actions" onClick={(ev) => ev.stopPropagation()}>
-                      <Tooltip title="编辑对话名称">
-                        <Button
-                          type="text"
-                          size="small"
-                          aria-label="编辑对话名称"
-                          icon={<Pencil size={12} />}
-                          onClick={() => startRenameSession(s)}
-                        />
-                      </Tooltip>
-                      <Tooltip title="删除会话">
-                        <Button
-                          type="text"
-                          size="small"
-                          aria-label="删除会话"
-                          icon={<Trash2 size={12} />}
-                          onClick={() => handleDeleteSession(s.session_uid)}
-                        />
-                      </Tooltip>
-                    </div>
-                  </div>
-
-                  {isEditing ? (
-                    <div className="yp-session-edit-row" onClick={(ev) => ev.stopPropagation()}>
-                      <Input
-                        size="small"
-                        autoFocus
-                        maxLength={120}
-                        value={editingSessionTitle}
-                        disabled={renamingSession}
-                        onChange={(e) => setEditingSessionTitle(e.target.value)}
-                        onPressEnter={() => commitRenameSession(s.session_uid)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            e.stopPropagation();
-                            cancelRenameSession();
-                          }
-                        }}
-                      />
-                      <Tooltip title="保存">
-                        <Button
-                          type="text"
-                          size="small"
-                          aria-label="保存对话名称"
-                          loading={renamingSession}
-                          icon={<Check size={13} />}
-                          onClick={() => commitRenameSession(s.session_uid)}
-                        />
-                      </Tooltip>
-                      <Tooltip title="取消">
-                        <Button
-                          type="text"
-                          size="small"
-                          aria-label="取消编辑"
-                          disabled={renamingSession}
-                          icon={<X size={13} />}
-                          onClick={cancelRenameSession}
-                        />
-                      </Tooltip>
-                    </div>
-                  ) : (
-                    <div
-                      className="yp-session-title"
-                      title={s.title || "未命名对话"}
-                      onDoubleClick={(ev) => {
-                        ev.stopPropagation();
-                        startRenameSession(s);
-                      }}
-                    >
-                      {s.title || "未命名对话"}
-                    </div>
-                  )}
-                </div>
-              );
-            })
-          )}
-          {loadingMoreSessions ? (
-            <div style={{ padding: "10px 4px 12px", textAlign: "center", fontSize: 12, color: "var(--yp-color-text-muted)" }}>
-              <Space size={6}>
-                <Spin size="small" />
-                <span>正在加载更多会话…</span>
-              </Space>
-            </div>
-          ) : sessionsHasMore ? (
-            <div style={{ padding: "8px 4px 12px", textAlign: "center" }}>
-              <Button
-                size="small"
-                type="text"
-                style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}
-                onClick={handleLoadMoreSessions}
-              >
-                向下滚动加载更多（{sessions.length}/{sessionsTotal}）
-              </Button>
-            </div>
-          ) : sessions.length >= 20 ? (
-            <div style={{ padding: "8px 4px 12px", textAlign: "center", fontSize: 11, color: "var(--yp-color-text-muted)" }}>
-              已加载全部 {sessionsTotal} 条会话
-            </div>
-          ) : null}
-        </div>
+        {sessionRailInner}
       </aside>
+
+      <Drawer
+        placement="left"
+        width={280}
+        title="对话列表"
+        open={mobileRailOpen}
+        onClose={() => setMobileRailOpen(false)}
+        styles={{ body: { padding: 0, display: "flex", flexDirection: "column" } }}
+      >
+        {sessionRailInner}
+      </Drawer>
 
       <section className="yp-chat-stage">
         <header className="yp-chat-toolbar">
-          <Space size={10} wrap>
+          <Space size={8} wrap>
             <Tooltip title={sessionRailCollapsed ? "展开会话列表" : "收起会话列表"}>
               <Button
                 type="text"
@@ -2331,7 +2435,7 @@ export default function ChatPage() {
               />
             </Tooltip>
             <Select
-              style={{ width: 200 }}
+              style={{ width: 196 }}
               value={selectedAgentUid || undefined}
               placeholder="选择主 Agent"
               onChange={handleSwitchSessionAgent}
@@ -2340,36 +2444,41 @@ export default function ChatPage() {
                 label: a.is_default ? `${a.name}（默认）` : a.name,
               }))}
             />
-            <Tooltip
-              title={`输入 ${sessionMetrics.total_input_tokens.toLocaleString()} Token · 输出 ${sessionMetrics.total_output_tokens.toLocaleString()} Token · 总耗时 ${sessionMetrics.total_duration_ms.toLocaleString()} ms`}
-            >
-              <div className="yp-session-metrics yp-mono">
-                <span>累计 {sessionMetrics.turn_count} 轮</span>
-                <span className="yp-session-metrics-sep">·</span>
-                <span>总耗时 {sessionMetrics.total_duration_ms.toLocaleString()} ms</span>
-                <span className="yp-session-metrics-sep">·</span>
-                <span>总用量 {sessionMetrics.total_tokens.toLocaleString()} Token</span>
-              </div>
-            </Tooltip>
-          </Space>
-          <Space size={8}>
-            {live.runUid ? (
-              <span className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
-                {live.runUid} · #{live.lastEventId}
-              </span>
+            {sessionMetrics.turn_count > 0 ? (
+              <Tooltip
+                title={`累计 ${sessionMetrics.turn_count} 轮 · 输入 ${sessionMetrics.total_input_tokens.toLocaleString()} Token · 输出 ${sessionMetrics.total_output_tokens.toLocaleString()} Token · 总耗时 ${sessionMetrics.total_duration_ms.toLocaleString()} ms`}
+              >
+                <div className="yp-session-metrics yp-mono yp-hide-narrow">
+                  <span>{sessionMetrics.turn_count} 轮</span>
+                  <span className="yp-session-metrics-sep">·</span>
+                  <span>{sessionMetrics.total_tokens.toLocaleString()} tok</span>
+                </div>
+              </Tooltip>
             ) : null}
-            <Button
-              size="small"
-              icon={<Minimize2 size={13} />}
-              loading={compacting}
-              disabled={!currentSessionUid || live.status === "streaming" || sessionMetrics.turn_count < 2}
-              onClick={handleCompactSession}
-            >
-              压缩上下文
-            </Button>
-            <Button size="small" onClick={() => openRunInspector()}>
-              运行检查
-            </Button>
+          </Space>
+          <Space size={4}>
+            <Tooltip title="压缩早期历史上下文，节省 Token">
+              <Button
+                type="text"
+                size="small"
+                icon={<Minimize2 size={14} />}
+                loading={compacting}
+                disabled={!currentSessionUid || live.status === "streaming" || sessionMetrics.turn_count < 2}
+                onClick={handleCompactSession}
+              >
+                <span className="yp-hide-narrow">压缩上下文</span>
+              </Button>
+            </Tooltip>
+            <Tooltip title={live.runUid ? `查看运行树与路由 (${live.runUid})` : "查看运行树与路由"}>
+              <Button
+                type="text"
+                size="small"
+                icon={<Activity size={14} />}
+                onClick={() => openRunInspector()}
+              >
+                <span className="yp-hide-narrow">运行检查</span>
+              </Button>
+            </Tooltip>
           </Space>
         </header>
 
@@ -2739,13 +2848,45 @@ export default function ChatPage() {
                 </div>
               ) : null}
 
-              {!sessionDetail?.messages.length && live.status === "idle" && !showPendingUserMsg ? (
-                <div style={{ textAlign: "center", padding: "64px 0", color: "var(--yp-color-text-muted)" }}>
-                  <div style={{ fontSize: 18, fontWeight: 500, color: "var(--yp-color-text)", marginBottom: 8 }}>
-                    开始一次多 Agent 协同对话
+              {loadingSessionDetail && sessionDetail?.session_uid !== currentSessionUid ? (
+                <div className="yp-session-loading">
+                  <Skeleton active paragraph={{ rows: 4 }} />
+                </div>
+              ) : null}
+
+              {!loadingSessionDetail && !sessionDetail?.messages.length && live.status === "idle" && !showPendingUserMsg ? (
+                <div className="yp-welcome-canvas">
+                  <div className="yp-welcome-logo">
+                    <BrandLogo size={42} showWordmark={false} />
                   </div>
-                  <div style={{ fontSize: 13 }}>
-                    主 Agent 将先拆解任务并展示进度与思考过程，按需委派专家子 Agent 协同完成。
+                  <h2 className="yp-welcome-title">
+                    {agents.find((a) => a.agent_uid === selectedAgentUid)?.name || "开始一次多 Agent 协同对话"}
+                  </h2>
+                  <p className="yp-welcome-subtitle">
+                    {agents.find((a) => a.agent_uid === selectedAgentUid)?.description ||
+                      "主 Agent 将按目标拆解任务并透明呈现思考与进度，按需动态调度专家子 Agent、知识库与工具协同完成。"}
+                  </p>
+                  <div className="yp-welcome-starters">
+                    {WELCOME_STARTERS.map((starter) => {
+                      const Icon = starter.icon;
+                      return (
+                        <button
+                          key={starter.title}
+                          type="button"
+                          className="yp-welcome-starter"
+                          onClick={() => {
+                            setDraft(starter.prompt);
+                            window.requestAnimationFrame(() => composerRef.current?.focus());
+                          }}
+                        >
+                          <span className="yp-welcome-starter-icon">
+                            <Icon size={15} />
+                          </span>
+                          <span className="yp-welcome-starter-title">{starter.title}</span>
+                          <span className="yp-welcome-starter-desc">{starter.desc}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}
@@ -2964,22 +3105,32 @@ export default function ChatPage() {
                 </div>
               </Space>
 
-              <Space>
+              <div>
                 {live.status === "streaming" ? (
-                  <Button danger size="small" icon={<Square size={13} />} onClick={handleCancelRun}>
-                    停止
-                  </Button>
-                ) : null}
-                <Button
-                  type="primary"
-                  icon={<Send size={14} />}
-                  loading={live.status === "streaming" || uploadingFiles}
-                  disabled={!draft.trim() && uploadedAttachments.length === 0}
-                  onClick={() => runAgUiSubmit(draft)}
-                >
-                  发送
-                </Button>
-              </Space>
+                  <Tooltip title="停止生成">
+                    <button
+                      type="button"
+                      className="yp-send-circle-btn is-stop"
+                      aria-label="停止生成"
+                      onClick={handleCancelRun}
+                    >
+                      <Square size={12} fill="currentColor" />
+                    </button>
+                  </Tooltip>
+                ) : (
+                  <Tooltip title="发送 (Enter)">
+                    <button
+                      type="button"
+                      className={`yp-send-circle-btn${draft.trim() || uploadedAttachments.length > 0 ? " is-ready" : ""}`}
+                      aria-label="发送消息"
+                      disabled={uploadingFiles || (!draft.trim() && uploadedAttachments.length === 0)}
+                      onClick={() => void runAgUiSubmit(draft)}
+                    >
+                      <ArrowUp size={16} strokeWidth={2.25} />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
             </div>
           </div>
         </div>

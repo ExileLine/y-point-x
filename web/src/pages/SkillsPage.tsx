@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { ApiError, request, type PaginatedResult } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 interface SkillRow {
   skill_uid: string;
@@ -28,6 +29,15 @@ export default function SkillsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 300);
+
+  useEffect(() => {
+    const trimmed = debouncedSearch.trim();
+    if (trimmed !== appliedQuery) {
+      setAppliedQuery(trimmed);
+      setPage(1);
+    }
+  }, [appliedQuery, debouncedSearch]);
 
   const [skillOpen, setSkillOpen] = useState(false);
   const [editingSkill, setEditingSkill] = useState<SkillRow | null>(null);

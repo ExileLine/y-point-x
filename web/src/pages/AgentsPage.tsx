@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 
 import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem, type PaginatedResult, type SessionItem } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 export default function AgentsPage() {
   const navigate = useNavigate();
@@ -17,6 +18,15 @@ export default function AgentsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 300);
+
+  useEffect(() => {
+    const trimmed = debouncedSearch.trim();
+    if (trimmed !== appliedQuery) {
+      setAppliedQuery(trimmed);
+      setPage(1);
+    }
+  }, [appliedQuery, debouncedSearch]);
   const [viewMode, setViewMode] = useState<"card" | "table">("card");
   const [createOpen, setCreateOpen] = useState(false);
   const [saving, setSaving] = useState(false);

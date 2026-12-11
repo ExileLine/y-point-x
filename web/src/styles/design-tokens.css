@@ -1,7 +1,7 @@
 :root {
   color-scheme: light;
   --yp-font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --yp-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --yp-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --yp-font-size-xs: 12px;
   --yp-font-size-sm: 13px;
@@ -20,76 +20,99 @@
   --yp-space-6: 24px;
   --yp-space-8: 32px;
 
-  --yp-radius-sm: 4px;
-  --yp-radius-md: 6px;
-  --yp-radius-lg: 8px;
-  --yp-radius-message: 14px;
+  --yp-radius-sm: 6px;
+  --yp-radius-md: 8px;
+  --yp-radius-lg: 12px;
+  --yp-radius-xl: 16px;
+  --yp-radius-message: 16px;
   --yp-radius-pill: 999px;
 
   --yp-border-width: 1px;
   --yp-focus-width: 2px;
 
-  --yp-nav-width: 208px;
-  --yp-nav-collapsed-width: 60px;
-  --yp-header-height: 48px;
+  --yp-nav-width: 220px;
+  --yp-nav-collapsed-width: 62px;
+  --yp-header-height: 52px;
   --yp-content-max-width: 1360px;
   --yp-message-max-width: 760px;
-  --yp-chat-rail-width: 256px;
+  --yp-chat-rail-width: 264px;
 
-  --yp-color-brand: #2563eb;
-  --yp-color-brand-hover: #1d4ed8;
-  --yp-color-brand-soft: #eff6ff;
+  /* Studio Ink · Light Palette */
+  --yp-color-brand: #2b59ff;
+  --yp-color-brand-hover: #1f47d6;
+  --yp-color-brand-soft: rgba(43, 89, 255, 0.08);
   --yp-color-on-brand: #ffffff;
 
-  --yp-color-page: #fafafb;
+  --yp-color-page: #f6f7f9;
   --yp-color-surface: #ffffff;
-  --yp-color-surface-muted: #f3f4f6;
-  --yp-color-text: #111827;
-  --yp-color-text-secondary: #4b5563;
-  --yp-color-text-muted: #6b7280;
-  --yp-color-border: #e5e7eb;
-  --yp-color-border-subtle: #f1f3f5;
-  --yp-color-focus: #2563eb;
+  --yp-color-surface-subtle: #f1f3f6;
+  --yp-color-surface-muted: #eef0f4;
+  --yp-color-text: #101318;
+  --yp-color-text-secondary: #475467;
+  --yp-color-text-muted: #667085;
+  --yp-color-border: #e4e7ec;
+  --yp-color-border-subtle: #eef0f4;
+  --yp-color-focus: #2b59ff;
 
-  --yp-color-chat-user-bg: #f3f6fc;
-  --yp-color-chat-user-border: #dbeafe;
+  --yp-color-chat-user-bg: #f0f4ff;
+  --yp-color-chat-user-border: rgba(43, 89, 255, 0.22);
 
-  --yp-color-code-bg: #f6f8fa;
+  --yp-color-code-bg: #f5f7fa;
+  --yp-color-code-header: #eceff4;
   --yp-color-success-text: #15803d;
   --yp-color-warning-text: #b45309;
   --yp-color-error-text: #b91c1c;
+  --yp-color-error-soft: #fef2f2;
+
+  --yp-shadow-sm: 0 1px 2px rgba(16, 19, 24, 0.04);
+  --yp-shadow-md: 0 4px 16px rgba(16, 19, 24, 0.06), 0 1px 3px rgba(16, 19, 24, 0.04);
+  --yp-shadow-composer: 0 6px 24px rgba(16, 19, 24, 0.06), 0 1px 3px rgba(16, 19, 24, 0.04);
+  --yp-shadow-focus: 0 0 0 3px rgba(43, 89, 255, 0.14);
+
+  --yp-dot-grid: rgba(16, 19, 24, 0.075);
 
   --yp-scrollbar-track: transparent;
-  --yp-scrollbar-thumb: rgba(15, 23, 42, 0.16);
-  --yp-scrollbar-thumb-hover: rgba(15, 23, 42, 0.3);
+  --yp-scrollbar-thumb: rgba(16, 19, 24, 0.15);
+  --yp-scrollbar-thumb-hover: rgba(16, 19, 24, 0.28);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --yp-color-brand: #3b82f6;
-  --yp-color-brand-hover: #60a5fa;
-  --yp-color-brand-soft: rgba(59, 130, 246, 0.14);
+  /* Studio Ink · Obsidian Dark Palette */
+  --yp-color-brand: #5c85ff;
+  --yp-color-brand-hover: #7b9eff;
+  --yp-color-brand-soft: rgba(92, 133, 255, 0.14);
   --yp-color-on-brand: #ffffff;
 
-  --yp-color-page: #0c0e12;
-  --yp-color-surface: #13161c;
-  --yp-color-surface-muted: #1b1f27;
-  --yp-color-text: #f3f4f6;
-  --yp-color-text-secondary: #d1d5db;
-  --yp-color-text-muted: #9ca3af;
-  --yp-color-border: #262b36;
-  --yp-color-border-subtle: #1d222b;
-  --yp-color-focus: #60a5fa;
+  --yp-color-page: #090b0f;
+  --yp-color-surface: #11141b;
+  --yp-color-surface-subtle: #161a24;
+  --yp-color-surface-muted: #1c212d;
+  --yp-color-text: #f3f5f8;
+  --yp-color-text-secondary: #c4cbd7;
+  --yp-color-text-muted: #8993a4;
+  --yp-color-border: rgba(255, 255, 255, 0.09);
+  --yp-color-border-subtle: rgba(255, 255, 255, 0.055);
+  --yp-color-focus: #5c85ff;
 
-  --yp-color-chat-user-bg: rgba(59, 130, 246, 0.12);
-  --yp-color-chat-user-border: rgba(59, 130, 246, 0.28);
+  --yp-color-chat-user-bg: rgba(92, 133, 255, 0.14);
+  --yp-color-chat-user-border: rgba(92, 133, 255, 0.28);
 
-  --yp-color-code-bg: #181c24;
+  --yp-color-code-bg: #141821;
+  --yp-color-code-header: #1a1f2b;
   --yp-color-success-text: #4ade80;
   --yp-color-warning-text: #fbbf24;
   --yp-color-error-text: #f87171;
+  --yp-color-error-soft: rgba(248, 113, 113, 0.14);
+
+  --yp-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --yp-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.35);
+  --yp-shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --yp-shadow-focus: 0 0 0 3px rgba(92, 133, 255, 0.22);
+
+  --yp-dot-grid: rgba(255, 255, 255, 0.065);
 
   --yp-scrollbar-track: transparent;
-  --yp-scrollbar-thumb: rgba(148, 163, 184, 0.24);
-  --yp-scrollbar-thumb-hover: rgba(148, 163, 184, 0.42);
+  --yp-scrollbar-thumb: rgba(148, 163, 184, 0.22);
+  --yp-scrollbar-thumb-hover: rgba(148, 163, 184, 0.38);
 }

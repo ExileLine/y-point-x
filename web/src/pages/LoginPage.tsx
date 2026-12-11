@@ -12,6 +12,7 @@ export default function LoginPage() {
   const { message } = AntdApp.useApp();
   const { resolvedTheme, setPreference } = useTheme();
   const [submitting, setSubmitting] = useState(false);
+  const [form] = Form.useForm<{ username: string; password: string }>();
 
   const handleFinish = async (values: { username: string; password: string }) => {
     setSubmitting(true);
@@ -29,6 +30,11 @@ export default function LoginPage() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleFillDevAccount = () => {
+    form.setFieldsValue({ username: "admin", password: "admin123" });
+    message.info("已填充本地开发默认账号");
   };
 
   return (
@@ -49,6 +55,7 @@ export default function LoginPage() {
         </div>
 
         <Form
+          form={form}
           layout="vertical"
           initialValues={{ username: "admin", password: "" }}
           onFinish={handleFinish}
@@ -68,14 +75,16 @@ export default function LoginPage() {
           >
             <Input.Password placeholder="输入密码" autoComplete="current-password" size="large" />
           </Form.Item>
-          <Button type="primary" htmlType="submit" block size="large" loading={submitting}>
-            登录
+          <Button type="primary" htmlType="submit" block size="large" loading={submitting} style={{ marginTop: 4 }}>
+            进入工作台
           </Button>
         </Form>
 
         <div className="yp-login-hint">
           <span>本地开发默认账号</span>
-          <span className="yp-mono">admin / admin123</span>
+          <button type="button" className="yp-login-fill-btn yp-mono" onClick={handleFillDevAccount}>
+            admin / admin123
+          </button>
         </div>
       </div>
     </div>

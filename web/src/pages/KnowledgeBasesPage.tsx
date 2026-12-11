@@ -32,6 +32,7 @@ import {
   type PaginatedResult,
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 interface KbRow {
   kb_uid: string;
@@ -56,6 +57,15 @@ export default function KnowledgeBasesPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 300);
+
+  useEffect(() => {
+    const trimmed = debouncedSearch.trim();
+    if (trimmed !== appliedQuery) {
+      setAppliedQuery(trimmed);
+      setKbPage(1);
+    }
+  }, [appliedQuery, debouncedSearch]);
   const [viewMode, setViewMode] = useState<"card" | "table">("card");
 
   const [kbOpen, setKbOpen] = useState(false);

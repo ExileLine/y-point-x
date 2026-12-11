@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 
 import { ApiError, request, type PaginatedResult, type RunSummaryItem } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 interface RunTreeData {
   root_run_uid: string;
@@ -31,6 +32,15 @@ export default function RunsPage() {
   const [stateFilter, setStateFilter] = useState<string | undefined>(undefined);
   const [searchText, setSearchText] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
+  const debouncedSearch = useDebouncedValue(searchText, 300);
+
+  useEffect(() => {
+    const trimmed = debouncedSearch.trim();
+    if (trimmed !== appliedQuery) {
+      setAppliedQuery(trimmed);
+      setPage(1);
+    }
+  }, [appliedQuery, debouncedSearch]);
   const [loading, setLoading] = useState(true);
   const [tree, setTree] = useState<RunTreeData | null>(null);
 
