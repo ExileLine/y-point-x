@@ -52,7 +52,12 @@ class RunAgentInput(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    threadId: str = Field(min_length=1, max_length=64, description="会话线程 ID（对应 session_uid）", examples=["sess_xxx"])
+    threadId: str | None = Field(
+        default=None,
+        max_length=64,
+        description="会话线程 ID（对应 session_uid；留空时服务端自动新建会话并在响应头 X-Session-Uid 返回）",
+        examples=["sess_xxx"],
+    )
     runId: str | None = Field(default=None, max_length=64, description="运行 ID（可选，服务端可自动生成）", examples=["run_xxx"])
     messages: list[AgUiMessageIn] = Field(default_factory=list, description="消息列表（服务端仅提取末尾新增用户输入）")
     state: dict[str, Any] = Field(default_factory=dict, description="客户端共享状态快照")

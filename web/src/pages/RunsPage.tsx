@@ -1,9 +1,9 @@
-import { App as AntdApp, Button, Drawer, Select, Space, Table, Tag } from "antd";
+import { App as AntdApp, Button, Drawer, Input, Select, Space, Table, Tag } from "antd";
 import { ExternalLink, Eye } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { ApiError, request, type RunSummaryItem } from "../api";
+import { ApiError, request, type PaginatedResult, type RunSummaryItem } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
 interface RunTreeData {
@@ -25,22 +25,36 @@ export default function RunsPage() {
   const navigate = useNavigate();
   const { message } = AntdApp.useApp();
   const [runs, setRuns] = useState<RunSummaryItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [stateFilter, setStateFilter] = useState<string | undefined>(undefined);
+  const [searchText, setSearchText] = useState("");
+  const [appliedQuery, setAppliedQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [tree, setTree] = useState<RunTreeData | null>(null);
 
   const loadRuns = useCallback(async () => {
     setLoading(true);
     try {
-      const qs = stateFilter ? `?state=${encodeURIComponent(stateFilter)}` : "";
-      const list = await request<RunSummaryItem[]>(`/api/v1/runs${qs}`);
-      setRuns(list);
+      const params = new URLSearchParams();
+      params.set("page", String(page));
+      params.set("page_size", String(pageSize));
+      if (stateFilter) {
+        params.set("state", stateFilter);
+      }
+      if (appliedQuery) {
+        params.set("q", appliedQuery);
+      }
+      const res = await request<PaginatedResult<RunSummaryItem>>(`/api/v1/runs?${params.toString()}`);
+      setRuns(res.items);
+      setTotal(res.total);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "加载运行记录失败");
     } finally {
       setLoading(false);
     }
-  }, [message, stateFilter]);
+  }, [appliedQuery, message, page, pageSize, stateFilter]);
 
   useEffect(() => {
     loadRuns();
@@ -63,20 +77,43 @@ export default function RunsPage() {
             <h1 className="yp-page-title">运行记录（Execution Trace）</h1>
             <p className="yp-page-subtitle">查看历史主/子 Agent 运行树、任务拆解进度、工具调用与失败归因。</p>
           </div>
-          <Select
-            allowClear
-            style={{ width: 160 }}
-            placeholder="按状态筛选"
-            value={stateFilter}
-            onChange={(val) => setStateFilter(val)}
-            options={[
-              { value: "running", label: "运行中" },
-              { value: "waiting_resume", label: "等待审批" },
-              { value: "completed", label: "已完成" },
-              { value: "failed", label: "失败" },
-              { value: "cancelled", label: "已取消" },
-            ]}
-          />
+          <Space size={8} wrap>
+            <Input.Search
+              allowClear
+              placeholder="搜索 Run ID / Agent / 摘要"
+              style={{ width: 240 }}
+              value={searchText}
+              onChange={(e) => {
+                const v = e.target.value;
+                setSearchText(v);
+                if (!v.trim() && appliedQuery) {
+                  setAppliedQuery("");
+                  setPage(1);
+                }
+              }}
+              onSearch={(v) => {
+                setAppliedQuery(v.trim());
+                setPage(1);
+              }}
+            />
+            <Select
+              allowClear
+              style={{ width: 150 }}
+              placeholder="按状态筛选"
+              value={stateFilter}
+              onChange={(val) => {
+                setStateFilter(val);
+                setPage(1);
+              }}
+              options={[
+                { value: "running", label: "运行中" },
+                { value: "waiting_resume", label: "等待审批" },
+                { value: "completed", label: "已完成" },
+                { value: "failed", label: "失败" },
+                { value: "cancelled", label: "已取消" },
+              ]}
+            />
+          </Space>
         </div>
 
         <div className="yp-panel">
@@ -84,7 +121,18 @@ export default function RunsPage() {
             rowKey="run_uid"
             loading={loading}
             dataSource={runs}
-            pagination={runs.length > 20 ? { pageSize: 20 } : false}
+            pagination={{
+              current: page,
+              pageSize,
+              total,
+              showSizeChanger: true,
+              pageSizeOptions: [10, 20, 50, 100],
+              showTotal: (t) => `共 ${t} 条`,
+              onChange: (nextPage, nextSize) => {
+                setPage(nextSize !== pageSize ? 1 : nextPage);
+                setPageSize(nextSize);
+              },
+            }}
             columns={[
               {
                 title: "Run ID",

@@ -9,21 +9,33 @@ from app.core.response import api_response
 from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionRunCreateIn, SessionUpdateIn
+from app.schemas.sessions.session import MessageFeedbackIn, SessionCompactIn, SessionCreateIn, SessionRunCreateIn, SessionUpdateIn
 from app.services.runs import run_service
 from app.services.sessions import session_service
 
 router = APIRouter(prefix="/sessions", tags=["会话"])
 
 
-@router.get("", summary="查询会话列表")
+@router.get("", summary="分页查询会话列表")
 async def get_sessions(
     agent_uid: str | None = Query(default=None, description="按归属 Agent UID 筛选"),
+    q: str | None = Query(default=None, description="按会话标题关键词搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回当前登录用户的会话列表（附带归属 Agent 标识）。"""
-    return api_response(data=await session_service.list_sessions(db, admin.id, agent_uid=agent_uid))
+    """分页返回当前登录用户的会话列表（附带归属 Agent 标识）。"""
+    return api_response(
+        data=await session_service.list_sessions(
+            db,
+            admin.id,
+            agent_uid=agent_uid,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
+    )
 
 
 @router.post("", summary="创建新会话")
@@ -39,11 +51,32 @@ async def create_session(
 @router.get("/{session_uid}", summary="查询会话详情快照")
 async def get_session(
     session_uid: str,
+    message_limit: int = Query(default=50, ge=1, le=200, description="首屏返回的最近公开消息条数"),
     admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回会话消息历史、最近任务拆解进度、产物与待处理中断。"""
-    return api_response(data=await session_service.get_session_detail(db, admin.id, session_uid))
+    """返回会话最近消息历史、任务拆解进度、产物与待处理中断。"""
+    return api_response(data=await session_service.get_session_detail(db, admin.id, session_uid, message_limit=message_limit))
+
+
+@router.get("/{session_uid}/messages", summary="游标分页加载更早会话消息")
+async def get_session_messages(
+    session_uid: str,
+    before_seq: int | None = Query(default=None, ge=1, description="加载序号严格小于该值的更早消息"),
+    limit: int = Query(default=50, ge=1, le=200, description="本次加载条数"),
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """按 seq 游标向上懒加载历史消息，返回按 seq 升序排列的消息列表与下一页游标。"""
+    return api_response(
+        data=await session_service.list_session_messages(
+            db,
+            admin.id,
+            session_uid,
+            before_seq=before_seq,
+            limit=limit,
+        )
+    )
 
 
 @router.put("/{session_uid}", summary="更新会话信息")
@@ -109,3 +142,27 @@ async def update_message_feedback(
     """保存用户对某轮助手回复的点赞/点踩与原因说明。"""
     data = await session_service.update_message_feedback(db, admin.id, session_uid, message_uid, payload)
     return api_response(data=data, message="反馈已保存")
+
+
+@router.post("/{session_uid}/compact", summary="手动压缩会话上下文")
+async def compact_session(
+    session_uid: str,
+    payload: SessionCompactIn | None = None,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """将当前会话较早轮次提炼为结构化压缩摘要，保留最近完整轮次以降低 Token 消耗。"""
+    keep = payload.keep_recent_turns if payload else 2
+    data = await session_service.compact_session(db, admin.id, session_uid, keep_recent_turns=keep)
+    return api_response(data=data, message="上下文压缩完成" if data.get("compacted") else str(data.get("reason") or "暂无需压缩"))
+
+
+@router.delete("/{session_uid}/compact", summary="清除会话上下文压缩")
+async def clear_session_compaction(
+    session_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """清除已生成的上下文压缩摘要与锚点，恢复向模型发送完整历史消息。"""
+    await session_service.clear_compaction(db, admin.id, session_uid)
+    return api_response(message="已恢复完整上下文")

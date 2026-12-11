@@ -1,18 +1,22 @@
-import { App as AntdApp, Button, Empty, Form, Input, Modal, Popconfirm, Segmented, Select, Space, Spin, Table, Tag } from "antd";
+import { App as AntdApp, Button, Empty, Form, Input, Modal, Pagination, Popconfirm, Segmented, Select, Space, Spin, Table, Tag } from "antd";
 import { Bot, LayoutGrid, List, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem, type SessionItem } from "../api";
+import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem, type PaginatedResult, type SessionItem } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
 export default function AgentsPage() {
   const navigate = useNavigate();
   const { message } = AntdApp.useApp();
   const [agents, setAgents] = useState<AgentItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(12);
   const [models, setModels] = useState<ModelConfigItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const [appliedQuery, setAppliedQuery] = useState("");
   const [viewMode, setViewMode] = useState<"card" | "table">("card");
   const [createOpen, setCreateOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -21,18 +25,25 @@ export default function AgentsPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [agentList, modelList] = await Promise.all([
-        request<AgentItem[]>("/api/v1/agents"),
-        request<ModelConfigItem[]>("/api/v1/llm/models"),
+      const params = new URLSearchParams();
+      params.set("page", String(page));
+      params.set("page_size", String(pageSize));
+      if (appliedQuery) {
+        params.set("q", appliedQuery);
+      }
+      const [agentPage, modelPage] = await Promise.all([
+        request<PaginatedResult<AgentItem>>(`/api/v1/agents?${params.toString()}`),
+        request<PaginatedResult<ModelConfigItem>>("/api/v1/llm/models?page=1&page_size=100"),
       ]);
-      setAgents(agentList);
-      setModels(modelList);
+      setAgents(agentPage.items);
+      setTotal(agentPage.total);
+      setModels(modelPage.items);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "加载 Agent 列表失败");
     } finally {
       setLoading(false);
     }
-  }, [message]);
+  }, [appliedQuery, message, page, pageSize]);
 
   useEffect(() => {
     loadData();
@@ -89,18 +100,7 @@ export default function AgentsPage() {
     return map;
   }, [models]);
 
-  const filtered = agents.filter((a) => {
-    const q = search.trim().toLowerCase();
-    if (!q) {
-      return true;
-    }
-    return (
-      a.name.toLowerCase().includes(q) ||
-      a.code.toLowerCase().includes(q) ||
-      (a.description || "").toLowerCase().includes(q) ||
-      (a.tags_json || []).some((t) => t.toLowerCase().includes(q))
-    );
-  });
+  const filtered = agents;
 
   return (
     <div className="yp-page-scroll">
@@ -121,10 +121,21 @@ export default function AgentsPage() {
           <div style={{ marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <Input.Search
               allowClear
-              placeholder="搜索 Agent 名称、编码、简介或标签"
+              placeholder="搜索 Agent 名称、编码或简介"
               style={{ maxWidth: 340 }}
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setSearch(v);
+                if (!v.trim() && appliedQuery) {
+                  setAppliedQuery("");
+                  setPage(1);
+                }
+              }}
+              onSearch={(v) => {
+                setAppliedQuery(v.trim());
+                setPage(1);
+              }}
             />
             <Segmented
               value={viewMode}
@@ -160,6 +171,7 @@ export default function AgentsPage() {
             ) : filtered.length === 0 ? (
               <Empty description="暂无匹配的 Agent" style={{ padding: "40px 0" }} />
             ) : (
+              <>
               <div className="yp-agent-grid">
                 {filtered.map((row) => (
                   <div key={row.agent_uid} className="yp-agent-card">
@@ -235,13 +247,41 @@ export default function AgentsPage() {
                   </div>
                 ))}
               </div>
+              {total > pageSize ? (
+                <div style={{ marginTop: 16, display: "flex", justifyContent: "flex-end" }}>
+                  <Pagination
+                    current={page}
+                    pageSize={pageSize}
+                    total={total}
+                    showSizeChanger
+                    pageSizeOptions={[12, 24, 48]}
+                    showTotal={(t) => `共 ${t} 个`}
+                    onChange={(p, ps) => {
+                      setPage(ps !== pageSize ? 1 : p);
+                      setPageSize(ps);
+                    }}
+                  />
+                </div>
+              ) : null}
+            </>
             )
           ) : (
             <Table<AgentItem>
               rowKey="agent_uid"
               loading={loading}
               dataSource={filtered}
-              pagination={filtered.length > 20 ? { pageSize: 20 } : false}
+              pagination={{
+                current: page,
+                pageSize,
+                total,
+                showSizeChanger: true,
+                pageSizeOptions: [12, 24, 48],
+                showTotal: (t) => `共 ${t} 个`,
+                onChange: (p, ps) => {
+                  setPage(ps !== pageSize ? 1 : p);
+                  setPageSize(ps);
+                },
+              }}
               columns={[
                 {
                   title: "名称",

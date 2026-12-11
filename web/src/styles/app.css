@@ -1385,6 +1385,68 @@ body,
   background-color: var(--yp-color-brand-soft);
 }
 
+/* 长会话上下文压缩锚点与折叠摘要卡 */
+.yp-compaction-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.yp-compaction-divider {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.yp-compaction-divider::before,
+.yp-compaction-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background-color: var(--yp-color-border);
+}
+
+.yp-compaction-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: var(--yp-border-width) solid var(--yp-color-chat-user-border);
+  background-color: var(--yp-color-brand-soft);
+  color: var(--yp-color-brand);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.yp-compaction-pill:hover {
+  border-color: var(--yp-color-brand);
+}
+
+.yp-compaction-card {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: var(--yp-radius-md);
+  border: var(--yp-border-width) solid var(--yp-color-border);
+  background-color: var(--yp-color-surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.yp-compaction-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 767px) {
   .yp-sidebar {
     display: none;

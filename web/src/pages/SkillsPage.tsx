@@ -1,8 +1,8 @@
-import { App as AntdApp, Button, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag } from "antd";
+import { App as AntdApp, Button, Form, Input, Modal, Popconfirm, Select, Space, Spin, Switch, Table, Tag } from "antd";
 import { Pencil, Plus, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
-import { ApiError, request } from "../api";
+import { ApiError, request, type PaginatedResult } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
 interface SkillRow {
@@ -14,59 +14,59 @@ interface SkillRow {
   state: string;
   allow_auto_match: boolean;
   is_enabled: boolean;
-  instructions_markdown: string | null;
+  has_instructions?: boolean;
+  instructions_markdown?: string | null;
   tags_json: string[];
 }
 
 export default function SkillsPage() {
   const { message } = AntdApp.useApp();
   const [skills, setSkills] = useState<SkillRow[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const [appliedQuery, setAppliedQuery] = useState("");
 
   const [skillOpen, setSkillOpen] = useState(false);
   const [editingSkill, setEditingSkill] = useState<SkillRow | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
   const [savingSkill, setSavingSkill] = useState(false);
   const [skillForm] = Form.useForm();
 
   const loadSkills = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await request<SkillRow[]>("/api/v1/skills");
-      setSkills(list);
+      const params = new URLSearchParams();
+      params.set("page", String(page));
+      params.set("page_size", String(pageSize));
+      if (appliedQuery) {
+        params.set("q", appliedQuery);
+      }
+      const res = await request<PaginatedResult<SkillRow>>(`/api/v1/skills?${params.toString()}`);
+      setSkills(res.items);
+      setTotal(res.total);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "加载技能列表失败");
     } finally {
       setLoading(false);
     }
-  }, [message]);
+  }, [appliedQuery, message, page, pageSize]);
 
   useEffect(() => {
     void loadSkills();
   }, [loadSkills]);
 
-  const filteredSkills = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) {
-      return skills;
-    }
-    return skills.filter(
-      (s) =>
-        s.name.toLowerCase().includes(q) ||
-        s.code.toLowerCase().includes(q) ||
-        (s.description || "").toLowerCase().includes(q) ||
-        (s.tags_json || []).some((t) => t.toLowerCase().includes(q)),
-    );
-  }, [skills, search]);
-
   const openCreateSkillModal = () => {
     setEditingSkill(null);
+    setLoadingDetail(false);
     skillForm.resetFields();
     skillForm.setFieldsValue({ version: "1.0.0", tags_json: [], allow_auto_match: true, is_enabled: true });
     setSkillOpen(true);
   };
 
-  const openEditSkillModal = (row: SkillRow) => {
+  const openEditSkillModal = async (row: SkillRow) => {
     setEditingSkill(row);
     skillForm.resetFields();
     skillForm.setFieldsValue({
@@ -80,6 +80,17 @@ export default function SkillsPage() {
       is_enabled: row.is_enabled,
     });
     setSkillOpen(true);
+    setLoadingDetail(true);
+    try {
+      const detail = await request<SkillRow>(`/api/v1/skills/${row.skill_uid}`);
+      skillForm.setFieldsValue({
+        instructions_markdown: detail.instructions_markdown || "",
+      });
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "加载技能完整指令失败");
+    } finally {
+      setLoadingDetail(false);
+    }
   };
 
   const handleSaveSkill = async () => {
@@ -148,18 +159,40 @@ export default function SkillsPage() {
           <div style={{ marginBottom: 16 }}>
             <Input.Search
               allowClear
-              placeholder="搜索技能名称、编码、说明或领域标签"
+              placeholder="搜索技能名称、编码或说明"
               style={{ maxWidth: 340 }}
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setSearch(v);
+                if (!v.trim() && appliedQuery) {
+                  setAppliedQuery("");
+                  setPage(1);
+                }
+              }}
+              onSearch={(v) => {
+                setAppliedQuery(v.trim());
+                setPage(1);
+              }}
             />
           </div>
 
           <Table<SkillRow>
             rowKey="skill_uid"
             loading={loading}
-            dataSource={filteredSkills}
-            pagination={false}
+            dataSource={skills}
+            pagination={{
+              current: page,
+              pageSize,
+              total,
+              showSizeChanger: true,
+              pageSizeOptions: [10, 20, 50],
+              showTotal: (t) => `共 ${t} 个`,
+              onChange: (p, ps) => {
+                setPage(ps !== pageSize ? 1 : p);
+                setPageSize(ps);
+              },
+            }}
             columns={[
               {
                 title: "名称",
@@ -229,6 +262,7 @@ export default function SkillsPage() {
           title={editingSkill ? "编辑技能" : "新增技能"}
           open={skillOpen}
           confirmLoading={savingSkill}
+          okButtonProps={{ disabled: loadingDetail }}
           onOk={handleSaveSkill}
           onCancel={() => {
             setSkillOpen(false);
@@ -236,6 +270,7 @@ export default function SkillsPage() {
           }}
           width={600}
         >
+          <Spin spinning={loadingDetail}>
           <Form form={skillForm} layout="vertical">
             <Form.Item label="技能名称" name="name" rules={[{ required: true, message: "请输入技能名称" }]}>
               <Input placeholder="例如：SQL 慢查询审计规范" />
@@ -269,6 +304,7 @@ export default function SkillsPage() {
               </Form.Item>
             </Space>
           </Form>
+          </Spin>
         </Modal>
       </div>
     </div>

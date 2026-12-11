@@ -29,8 +29,13 @@ SUBAGENT_HARNESS_SYSTEM_RULES = (
 )
 
 
-def compose_system_instructions(snapshot: dict[str, Any], *, is_subagent: bool = False) -> str:
-    """按合并策略拼装用户系统指令、常驻技能指令、子 Agent 目录与内置 Harness 规范。"""
+def compose_system_instructions(
+    snapshot: dict[str, Any],
+    *,
+    is_subagent: bool = False,
+    context_summary: str | None = None,
+) -> str:
+    """按合并策略拼装用户系统指令、常驻技能指令、历史压缩摘要、子 Agent 目录与内置 Harness 规范。"""
     instructions_cfg = snapshot.get("instructions") or {}
     user_prompt = (instructions_cfg.get("system_prompt") or "").strip()
     strategy = instructions_cfg.get("prompt_merge_strategy") or PromptMergeStrategy.APPEND_HARNESS
@@ -117,6 +122,12 @@ def compose_system_instructions(snapshot: dict[str, Any], *, is_subagent: bool =
             reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
             kb_lines.append(f"- [{src_label}] {kb.get('name', kb.get('code'))} (code={kb.get('code')}): {desc}{reason_str}")
         sections.append("\n".join(kb_lines))
+
+    if not is_subagent and context_summary and context_summary.strip():
+        sections.append(
+            "【历史会话压缩摘要（请结合以下已压缩的前序背景与下方近期完整对话继续回答）】\n"
+            + context_summary.strip()
+        )
 
     subagents = [] if is_subagent else (snapshot.get("subagents") or [])
     if subagents:

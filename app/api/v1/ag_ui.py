@@ -6,12 +6,15 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.runtime.events.event_bus import run_event_bus
 from app.schemas.ag_ui.protocol import RunAgentInput
+from app.schemas.sessions.session import SessionCreateIn
 from app.services.runs import run_service
+from app.services.sessions import session_service
 
 router = APIRouter(prefix="/ag-ui", tags=["AG-UI 公开流"])
 
@@ -40,10 +43,22 @@ async def ag_ui_run(
     resume_list = [entry.model_dump() for entry in payload.resume] if payload.resume else None
     user_message = None if resume_list else _extract_last_user_message(payload)
 
+    session_uid = (payload.threadId or "").strip()
+    if not session_uid:
+        if resume_list:
+            raise CustomException(status_code=400, detail="审批恢复请求必须提供 threadId", custom_code=10005)
+        auto_title = (user_message or "").strip()[:30] or "API 会话"
+        created_session = await session_service.create_session(
+            db,
+            admin.id,
+            SessionCreateIn(default_agent_uid=forwarded.agent_uid, title=auto_title),
+        )
+        session_uid = created_session["session_uid"]
+
     run_row, start_after_seq = await run_service.submit_or_resume_run(
         db,
         user_id=admin.id,
-        session_uid=payload.threadId,
+        session_uid=session_uid,
         user_message=user_message,
         agent_uid=forwarded.agent_uid,
         model_uid=forwarded.model_uid,
@@ -66,6 +81,7 @@ async def ag_ui_run(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+            "X-Session-Uid": run_row.session_uid,
             "X-Run-Uid": run_row.root_run_uid,
         },
     )

@@ -220,7 +220,7 @@ export interface AgentItem {
   config_version: number;
   model_uid: string;
   fallback_model_uid: string | null;
-  system_prompt: string;
+  system_prompt?: string;
   prompt_merge_strategy: string;
   runtime_settings_json: AgentRuntimeSettings;
   update_time: string | null;
@@ -297,6 +297,11 @@ export interface InterruptItem {
   state: string;
   title: string;
   prompt_text: string | null;
+  request_payload?: {
+    tool_name?: string;
+    tool_source?: string;
+    arguments?: Record<string, unknown>;
+  } | null;
 }
 
 export interface ContextBreakdownPart {
@@ -418,13 +423,43 @@ export interface SessionMessageItem {
   create_time: string | null;
 }
 
+export interface SessionCompactionMeta {
+  compacted_up_to_seq: number;
+  compacted_message_count: number;
+  compacted_turn_count: number;
+  summary_tokens: number;
+  original_tokens: number;
+  saved_tokens: number;
+  mode: "llm" | "extractive" | string;
+  compacted_at: string;
+}
+
 export interface SessionDetail extends SessionItem {
   metrics?: SessionMetrics;
   messages: SessionMessageItem[];
+  has_more_messages?: boolean;
+  earliest_message_seq?: number | null;
+  total_messages?: number;
   artifacts: ArtifactMeta[];
   pending_interrupts: InterruptItem[];
   plans: Record<string, { run_uid: string; agent_name: string; tasks: PlanTaskItem[] }>;
   tool_invocations?: Record<string, RunToolInvocationItem[]>;
+  context_summary?: string | null;
+  compaction?: SessionCompactionMeta | null;
+}
+
+export interface PaginatedResult<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
+}
+
+export interface MessagePageResult {
+  items: SessionMessageItem[];
+  has_more: boolean;
+  next_before_seq: number | null;
 }
 
 export interface RunSummaryItem {
@@ -582,4 +617,19 @@ export async function uploadKbDocument(kbUid: string, file: File): Promise<KbDoc
     method: "POST",
     body: form,
   });
+}
+
+export interface ApiKeyItem {
+  key_uid: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  is_enabled: boolean;
+  expires_at: string | null;
+  last_used_at: string | null;
+  create_time: string | null;
+}
+
+export interface ApiKeyCreateResult extends ApiKeyItem {
+  api_key: string;
 }

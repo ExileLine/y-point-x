@@ -16,7 +16,7 @@ import {
 import { Pencil, Plus, RefreshCw, Trash2, Wrench } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
-import { ApiError, request } from "../api";
+import { ApiError, request, type PaginatedResult } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
 interface ToolRow {
@@ -75,7 +75,13 @@ const DEFAULT_TOOL_SCHEMA_TEXT = JSON.stringify(
 export default function ToolsResourcesPage() {
   const { message } = AntdApp.useApp();
   const [tools, setTools] = useState<ToolRow[]>([]);
+  const [toolsTotal, setToolsTotal] = useState(0);
+  const [toolsPage, setToolsPage] = useState(1);
+  const [toolsPageSize, setToolsPageSize] = useState(20);
   const [mcps, setMcps] = useState<McpRow[]>([]);
+  const [mcpsTotal, setMcpsTotal] = useState(0);
+  const [mcpsPage, setMcpsPage] = useState(1);
+  const [mcpsPageSize, setMcpsPageSize] = useState(20);
   const [loading, setLoading] = useState(true);
 
   const [toolOpen, setToolOpen] = useState(false);
@@ -94,18 +100,20 @@ export default function ToolsResourcesPage() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [t, m] = await Promise.all([
-        request<ToolRow[]>("/api/v1/tools"),
-        request<McpRow[]>("/api/v1/mcp-servers"),
+      const [tPage, mPage] = await Promise.all([
+        request<PaginatedResult<ToolRow>>(`/api/v1/tools?page=${toolsPage}&page_size=${toolsPageSize}`),
+        request<PaginatedResult<McpRow>>(`/api/v1/mcp-servers?page=${mcpsPage}&page_size=${mcpsPageSize}`),
       ]);
-      setTools(t);
-      setMcps(m);
+      setTools(tPage.items);
+      setToolsTotal(tPage.total);
+      setMcps(mPage.items);
+      setMcpsTotal(mPage.total);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "加载工具与 MCP 配置失败");
     } finally {
       setLoading(false);
     }
-  }, [message]);
+  }, [mcpsPage, mcpsPageSize, message, toolsPage, toolsPageSize]);
 
   useEffect(() => {
     void loadAll();
@@ -118,6 +126,7 @@ export default function ToolsResourcesPage() {
     toolForm.setFieldsValue({
       http_method: "GET",
       risk_level: "read_only",
+      default_requires_approval: false,
       timeout_seconds: 30,
       is_enabled: true,
       input_schema_text: DEFAULT_TOOL_SCHEMA_TEXT,
@@ -139,6 +148,7 @@ export default function ToolsResourcesPage() {
       headers_text: JSON.stringify(cfg.headers || {}, null, 2),
       input_schema_text: JSON.stringify(row.input_schema_json || { type: "object", properties: {} }, null, 2),
       risk_level: row.risk_level,
+      default_requires_approval: Boolean(row.default_requires_approval),
       timeout_seconds: row.timeout_seconds ?? 30,
       is_enabled: row.is_enabled,
     });
@@ -170,6 +180,7 @@ export default function ToolsResourcesPage() {
         name: String(values.name || "").trim(),
         description: String(values.description || "").trim(),
         risk_level: values.risk_level,
+        default_requires_approval: Boolean(values.default_requires_approval),
         input_schema_json: parsedSchema,
         execution_config_json: {
           url: String(values.http_url || "").trim(),
@@ -225,6 +236,7 @@ export default function ToolsResourcesPage() {
       transport_type: "streamable_http",
       auth_type: "none",
       timeout_seconds: 30,
+      default_requires_approval: false,
       allow_auto_match: true,
       is_enabled: true,
     });
@@ -246,6 +258,7 @@ export default function ToolsResourcesPage() {
       auth_type: row.auth_type || "none",
       auth_config_raw: "",
       timeout_seconds: row.timeout_seconds ?? 30,
+      default_requires_approval: Boolean(row.default_requires_approval),
       allow_auto_match: row.allow_auto_match ?? true,
       is_enabled: row.is_enabled,
     });
@@ -275,6 +288,7 @@ export default function ToolsResourcesPage() {
         command_json: commandJson,
         auth_type: values.auth_type || "none",
         timeout_seconds: values.timeout_seconds ?? 30,
+        default_requires_approval: Boolean(values.default_requires_approval),
         allow_auto_match: Boolean(values.allow_auto_match),
         is_enabled: Boolean(values.is_enabled),
       };
@@ -363,13 +377,27 @@ export default function ToolsResourcesPage() {
             items={[
               {
                 key: "mcp",
-                label: `MCP Servers (${mcps.length})`,
+                label: `MCP Servers (${mcpsTotal})`,
                 children: (
                   <Table<McpRow>
                     rowKey="mcp_uid"
                     loading={loading}
                     dataSource={mcps}
-                    pagination={false}
+                    pagination={
+                      mcpsTotal > mcpsPageSize
+                        ? {
+                            current: mcpsPage,
+                            pageSize: mcpsPageSize,
+                            total: mcpsTotal,
+                            showSizeChanger: true,
+                            showTotal: (t) => `共 ${t} 个`,
+                            onChange: (p, ps) => {
+                              setMcpsPage(ps !== mcpsPageSize ? 1 : p);
+                              setMcpsPageSize(ps);
+                            },
+                          }
+                        : false
+                    }
                     columns={[
                       {
                         title: "名称",
@@ -385,6 +413,11 @@ export default function ToolsResourcesPage() {
                               ) : (
                                 <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
                               )}
+                              {r.default_requires_approval ? (
+                                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                                  需审批
+                                </Tag>
+                              ) : null}
                             </Space>
                             <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
                               {r.code} · {r.transport_type}
@@ -449,13 +482,27 @@ export default function ToolsResourcesPage() {
               },
               {
                 key: "tools",
-                label: `Tools (${tools.length})`,
+                label: `Tools (${toolsTotal})`,
                 children: (
                   <Table<ToolRow>
                     rowKey="tool_uid"
                     loading={loading}
                     dataSource={tools}
-                    pagination={false}
+                    pagination={
+                      toolsTotal > toolsPageSize
+                        ? {
+                            current: toolsPage,
+                            pageSize: toolsPageSize,
+                            total: toolsTotal,
+                            showSizeChanger: true,
+                            showTotal: (t) => `共 ${t} 个`,
+                            onChange: (p, ps) => {
+                              setToolsPage(ps !== toolsPageSize ? 1 : p);
+                              setToolsPageSize(ps);
+                            },
+                          }
+                        : false
+                    }
                     columns={[
                       {
                         title: "名称",
@@ -465,6 +512,11 @@ export default function ToolsResourcesPage() {
                             <Space size={6}>
                               <span style={{ fontWeight: 500 }}>{r.name}</span>
                               {r.is_builtin ? <Tag>内置</Tag> : <Tag color="blue">HTTP</Tag>}
+                              {r.default_requires_approval || r.risk_level === "write_destructive" || r.risk_level === "external_side_effect" ? (
+                                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                                  需审批
+                                </Tag>
+                              ) : null}
                             </Space>
                             <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
                               {r.code}
@@ -584,6 +636,14 @@ export default function ToolsResourcesPage() {
               >
                 <Switch />
               </Form.Item>
+              <Form.Item
+                label="默认需人工审批"
+                name="default_requires_approval"
+                valuePropName="checked"
+                tooltip="开启后调用该 MCP 下任意工具前都会暂停等待用户人工批准"
+              >
+                <Switch />
+              </Form.Item>
               <Form.Item label="启用" name="is_enabled" valuePropName="checked">
                 <Switch />
               </Form.Item>
@@ -616,17 +676,26 @@ export default function ToolsResourcesPage() {
               <Form.Item label="HTTP 方法" name="http_method" style={{ width: 120 }}>
                 <Select options={["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => ({ value: m, label: m }))} />
               </Form.Item>
-              <Form.Item label="风险等级" name="risk_level" style={{ width: 150 }}>
+              <Form.Item label="风险等级" name="risk_level" style={{ width: 170 }}>
                 <Select
                   options={[
                     { value: "read_only", label: "只读 (read_only)" },
-                    { value: "side_effect", label: "副作用 (side_effect)" },
-                    { value: "destructive", label: "高危 (destructive)" },
+                    { value: "write_safe", label: "安全写 (write_safe)" },
+                    { value: "external_side_effect", label: "外部副作用 (external_side_effect)" },
+                    { value: "write_destructive", label: "高危破坏 (write_destructive)" },
                   ]}
                 />
               </Form.Item>
               <Form.Item label="超时秒数" name="timeout_seconds">
                 <InputNumber min={1} max={300} style={{ width: 110 }} />
+              </Form.Item>
+              <Form.Item
+                label="默认需人工审批"
+                name="default_requires_approval"
+                valuePropName="checked"
+                tooltip="开启后（或风险等级为副作用/高危且 Agent 审批策略为风险审批时），调用前会暂停等待用户确认"
+              >
+                <Switch />
               </Form.Item>
               <Form.Item label="启用" name="is_enabled" valuePropName="checked">
                 <Switch />

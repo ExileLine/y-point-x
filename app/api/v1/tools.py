@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : tools.py
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.response import api_response
@@ -20,13 +20,16 @@ from app.services.tools import tool_service
 router = APIRouter(tags=["工具与 MCP"])
 
 
-@router.get("/tools", summary="查询工具定义列表")
+@router.get("/tools", summary="分页查询工具定义列表")
 async def get_tools(
+    q: str | None = Query(default=None, description="按名称、编码或说明搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回平台内置及自定义工具列表。"""
-    return api_response(data=await tool_service.list_tools(db))
+    """分页返回平台内置及自定义工具列表。"""
+    return api_response(data=await tool_service.list_tools(db, q=q, page=page, page_size=page_size))
 
 
 @router.post("/tools", summary="新增自定义工具")
@@ -61,13 +64,16 @@ async def delete_tool(
     return api_response(code=204)
 
 
-@router.get("/mcp-servers", summary="查询 MCP Server 列表")
+@router.get("/mcp-servers", summary="分页查询 MCP Server 列表")
 async def get_mcp_servers(
+    q: str | None = Query(default=None, description="按名称、编码或说明搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回全部未删除的 MCP Server 配置。"""
-    return api_response(data=await tool_service.list_mcp_servers(db))
+    """分页返回未删除的 MCP Server 配置。"""
+    return api_response(data=await tool_service.list_mcp_servers(db, q=q, page=page, page_size=page_size))
 
 
 @router.post("/mcp-servers", summary="注册 MCP Server")

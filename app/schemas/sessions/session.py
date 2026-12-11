@@ -57,3 +57,9 @@ class MessageFeedbackIn(BaseModel):
     rating: Literal["like", "dislike", "none"] = Field(..., description="反馈类型：like/dislike/none（清除）", examples=["like"])
     tags: list[str] = Field(default_factory=list, description="点踩快捷原因标签", examples=[["逻辑不清晰"]])
     reason: str | None = Field(default=None, max_length=500, description="补充说明文本", examples=["希望给出更具体的步骤"])
+
+
+class SessionCompactIn(BaseModel):
+    """手动触发会话上下文压缩入参。"""
+
+    keep_recent_turns: int = Field(default=2, ge=0, le=20, description="保留最近完整轮次数", examples=[2])

@@ -5,14 +5,16 @@
 import json
 import secrets
 from datetime import timedelta
+from typing import Any
 
 import shortuuid
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import LoginType
 from app.core.security import API_KEY_PREFIX, Token, hash_token
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.admin import Admin
 from app.models.auth.api_key import ApiKey
 from app.models.base import shanghai_now
@@ -71,16 +73,23 @@ async def logout_admin(raw_token: str | None) -> None:
     await token_mgr.revoke_single_token(raw_token)
 
 
-async def list_api_keys(db: AsyncSession, owner_id: int) -> list[dict]:
-    """查询当前管理员名下所有未删除的程序调用 API Key。"""
-    rows = (
-        await db.execute(
-            select(ApiKey)
-            .where(ApiKey.owner_id == owner_id, ApiKey.is_deleted == 0)
-            .order_by(ApiKey.id.desc())
-        )
-    ).scalars().all()
-    return [_serialize_api_key(r) for r in rows]
+async def list_api_keys(
+    db: AsyncSession,
+    owner_id: int,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询当前管理员名下未删除的程序调用 API Key。"""
+    stmt = select(ApiKey).where(ApiKey.owner_id == owner_id, ApiKey.is_deleted == 0)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(or_(ApiKey.name.ilike(pat), ApiKey.key_prefix.ilike(pat)))
+    stmt = stmt.order_by(ApiKey.id.desc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_api_key(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
 async def create_api_key(db: AsyncSession, owner_id: int, payload: ApiKeyCreateIn) -> dict:

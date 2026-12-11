@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums import KnowledgeBaseState, KnowledgeRetrievalMode, ModelProviderType
 from app.core.security import decrypt_secret
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.knowledge.kb_chunk import KbChunk
 from app.models.knowledge.kb_document import KbDocument
 from app.models.knowledge.knowledge_base import KnowledgeBase
@@ -269,32 +270,41 @@ async def _refresh_kb_stats(db: AsyncSession, kb: KnowledgeBase) -> None:
     kb.state = KnowledgeBaseState.READY if kb.document_count > 0 else KnowledgeBaseState.EMPTY
 
 
-async def list_kb_documents(db: AsyncSession, kb_uid: str) -> list[dict[str, Any]]:
-    """查询指定知识库下全部未删除文档，并附带分块向量维度。"""
+async def list_kb_documents(
+    db: AsyncSession,
+    kb_uid: str,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询指定知识库下未删除文档，并附带分块向量维度。"""
     kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not kb:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
-    rows = (
-        await db.execute(
-            select(KbDocument)
-            .where(KbDocument.kb_uid == kb_uid, KbDocument.is_deleted == 0)
-            .order_by(KbDocument.id.desc())
-        )
-    ).scalars().all()
-    dim_rows = (
-        await db.execute(
-            select(KbChunk.doc_uid, func.max(KbChunk.embedding_dim))
-            .where(KbChunk.kb_uid == kb_uid, KbChunk.is_deleted == 0)
-            .group_by(KbChunk.doc_uid)
-        )
-    ).all()
-    dim_map = {str(r[0]): int(r[1] or 0) for r in dim_rows}
+    stmt = select(KbDocument).where(KbDocument.kb_uid == kb_uid, KbDocument.is_deleted == 0)
+    keyword = (q or "").strip()
+    if keyword:
+        stmt = stmt.where(KbDocument.filename.ilike(f"%{keyword}%"))
+    stmt = stmt.order_by(KbDocument.id.desc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    doc_uids = [r.doc_uid for r in rows]
+    dim_map: dict[str, int] = {}
+    if doc_uids:
+        dim_rows = (
+            await db.execute(
+                select(KbChunk.doc_uid, func.max(KbChunk.embedding_dim))
+                .where(KbChunk.kb_uid == kb_uid, KbChunk.doc_uid.in_(doc_uids), KbChunk.is_deleted == 0)
+                .group_by(KbChunk.doc_uid)
+            )
+        ).all()
+        dim_map = {str(r[0]): int(r[1] or 0) for r in dim_rows}
     result: list[dict[str, Any]] = []
     for r in rows:
         item = _serialize_doc(r)
         item["embedding_dim"] = dim_map.get(r.doc_uid, 0)
         result.append(item)
-    return result
+    return build_page_result(result, total=total, page=safe_page, page_size=safe_size)
 
 
 async def upload_kb_document(
@@ -389,16 +399,22 @@ async def upload_kb_document(
     return res
 
 
-async def list_document_chunks(db: AsyncSession, kb_uid: str, doc_uid: str) -> list[dict[str, Any]]:
-    """查询指定文档的切片列表（不返回大体积原始向量数组，只返回维度信息）。"""
-    rows = (
-        await db.execute(
-            select(KbChunk)
-            .where(KbChunk.kb_uid == kb_uid, KbChunk.doc_uid == doc_uid, KbChunk.is_deleted == 0)
-            .order_by(KbChunk.chunk_index.asc())
-        )
-    ).scalars().all()
-    return [
+async def list_document_chunks(
+    db: AsyncSession,
+    kb_uid: str,
+    doc_uid: str,
+    *,
+    page: int = DEFAULT_PAGE,
+    page_size: int = 50,
+) -> dict[str, Any]:
+    """分页查询指定文档的切片列表（不返回大体积原始向量数组，只返回维度信息）。"""
+    stmt = (
+        select(KbChunk)
+        .where(KbChunk.kb_uid == kb_uid, KbChunk.doc_uid == doc_uid, KbChunk.is_deleted == 0)
+        .order_by(KbChunk.chunk_index.asc())
+    )
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size, max_page_size=200)
+    items = [
         {
             "chunk_uid": c.chunk_uid,
             "doc_uid": c.doc_uid,
@@ -412,6 +428,7 @@ async def list_document_chunks(db: AsyncSession, kb_uid: str, doc_uid: str) -> l
         }
         for c in rows
     ]
+    return build_page_result(items, total=total, page=safe_page, page_size=safe_size)
 
 
 async def delete_kb_document(db: AsyncSession, kb_uid: str, doc_uid: str) -> None:

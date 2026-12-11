@@ -2,12 +2,15 @@
 # @Author  : yangyuexiong
 # @File    : agent_service.py
 
+from typing import Any
+
 import shortuuid
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ApprovalPolicy, ToolCallability, ToolRiskLevel
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.agents.agent_profile import AgentProfile
 from app.models.knowledge.agent_kb_binding import AgentKbBinding
 from app.models.knowledge.kb_document import KbDocument
@@ -35,10 +38,10 @@ from app.schemas.agents.agent import (
 )
 
 
-def _serialize_agent(item: AgentProfile) -> dict:
-    """序列化 Agent 配置主记录。"""
+def _serialize_agent(item: AgentProfile, *, include_prompt: bool = True) -> dict[str, Any]:
+    """序列化 Agent 配置主记录；列表接口可裁剪 system_prompt 等大字段。"""
     settings = AgentRuntimeSettings.model_validate(item.runtime_settings_json or {}).model_dump()
-    return {
+    data: dict[str, Any] = {
         "agent_uid": item.agent_uid,
         "code": item.code,
         "name": item.name,
@@ -52,12 +55,14 @@ def _serialize_agent(item: AgentProfile) -> dict:
         "model_uid": item.model_uid,
         "fallback_model_uid": item.fallback_model_uid,
         "model_params_override_json": item.model_params_override_json or {},
-        "system_prompt": item.system_prompt or "",
-        "prompt_variables_schema_json": item.prompt_variables_schema_json or {},
         "prompt_merge_strategy": item.prompt_merge_strategy,
         "runtime_settings_json": settings,
         "update_time": item.update_time.strftime("%Y-%m-%d %H:%M:%S") if item.update_time else None,
     }
+    if include_prompt:
+        data["system_prompt"] = item.system_prompt or ""
+        data["prompt_variables_schema_json"] = item.prompt_variables_schema_json or {}
+    return data
 
 
 def resolve_effective_approval(
@@ -80,11 +85,33 @@ def resolve_effective_approval(
     return False
 
 
-async def list_agents(db: AsyncSession) -> list[dict]:
-    """查询全部未删除的 Agent 列表。"""
-    stmt = select(AgentProfile).where(AgentProfile.is_deleted == 0).order_by(AgentProfile.is_default.desc(), AgentProfile.id.asc())
-    rows = (await db.execute(stmt)).scalars().all()
-    return [_serialize_agent(r) for r in rows]
+async def list_agents(
+    db: AsyncSession,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询未删除的 Agent 列表（列表态裁剪 system_prompt 大字段）。"""
+    stmt = select(AgentProfile).where(AgentProfile.is_deleted == 0)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                AgentProfile.name.ilike(pat),
+                AgentProfile.code.ilike(pat),
+                AgentProfile.description.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(AgentProfile.is_default.desc(), AgentProfile.id.asc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result(
+        [_serialize_agent(r, include_prompt=False) for r in rows],
+        total=total,
+        page=safe_page,
+        page_size=safe_size,
+    )
 
 
 async def get_agent_detail(db: AsyncSession, agent_uid: str) -> dict:

@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRESQL_USERNAME:-ypoint}
+      POSTGRES_PASSWORD: ${POSTGRESQL_PASSWORD:-ypoint_change_me}
+      POSTGRES_DB: ${POSTGRESQL_DATABASE:-y_point_x}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRESQL_USERNAME:-ypoint} -d ${POSTGRESQL_DATABASE:-y_point_x}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: >
+      sh -c 'if [ -n "$REDIS_PWD" ]; then
+        exec redis-server --appendonly yes --requirepass "$REDIS_PWD";
+      else
+        exec redis-server --appendonly yes;
+      fi'
+    environment:
+      REDIS_PWD: ${REDIS_PWD:-}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "if [ -n \"$REDIS_PWD\" ]; then redis-cli -a \"$REDIS_PWD\" ping; else redis-cli ping; fi | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENV: ${ENV:-production}
+      DEBUG: ${DEBUG:-False}
+      DOCS_ENABLE: ${DOCS_ENABLE:-False}
+      DEV_SEED_ENABLED: ${DEV_SEED_ENABLED:-False}
+      DB_BACKEND: postgresql
+      POSTGRESQL_HOSTNAME: postgres
+      POSTGRESQL_PORT: 5432
+      POSTGRESQL_USERNAME: ${POSTGRESQL_USERNAME:-ypoint}
+      POSTGRESQL_PASSWORD: ${POSTGRESQL_PASSWORD:-ypoint_change_me}
+      POSTGRESQL_DATABASE: ${POSTGRESQL_DATABASE:-y_point_x}
+      REDIS_ENABLED: ${REDIS_ENABLED:-True}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PWD: ${REDIS_PWD:-}
+      REDIS_DB: ${REDIS_DB:-0}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set in .env}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?CREDENTIAL_ENCRYPTION_KEY must be set in .env}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-False}
+      ALLOW_ORIGINS: ${ALLOW_ORIGINS:-["http://localhost:8080"]}
+      RUN_HOST: 0.0.0.0
+      RUN_PORT: 8000
+      AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - app_storage:/app/storage
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  frontend:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-8080}:80"
+
+volumes:
+  postgres_data:
+  redis_data:
+  app_storage:

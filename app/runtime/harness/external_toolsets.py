@@ -12,7 +12,14 @@ import httpx
 from loguru import logger
 from sqlalchemy import select, update
 
-from app.core.enums import McpAuthType, McpHealthState, McpTransportType, ToolExecutionType, ToolSourceType
+from app.core.enums import (
+    ApprovalPolicy,
+    McpAuthType,
+    McpHealthState,
+    McpTransportType,
+    ToolExecutionType,
+    ToolSourceType,
+)
 from app.core.security import decrypt_secret
 from app.db.session import AsyncSessionLocal
 from app.models.base import shanghai_now
@@ -103,16 +110,48 @@ def build_mcp_transport(server_cfg: dict[str, Any], headers: dict[str, str]) -> 
     )
 
 
+_RISKY_LEVELS = frozenset({"write_destructive", "external_side_effect"})
+
+
+def should_require_approval_for_http_tool(spec: dict[str, Any], approval_policy: str) -> bool:
+    """判定自定义 HTTP 工具在当前 Agent 审批策略下是否必须经过人工审批。"""
+    if approval_policy == ApprovalPolicy.NEVER:
+        return False
+    if approval_policy == ApprovalPolicy.ALWAYS:
+        return True
+    if "effective_requires_approval" in spec and spec["effective_requires_approval"] is not None:
+        return bool(spec["effective_requires_approval"])
+    return bool(spec.get("default_requires_approval")) or str(spec.get("risk_level") or "") in _RISKY_LEVELS
+
+
+def should_require_approval_for_mcp_tool(
+    *,
+    raw_tool_name: str,
+    default_requires_approval: bool,
+    approval_tool_names: set[str],
+    approval_policy: str,
+) -> bool:
+    """判定 MCP 工具在当前 Agent 审批策略下是否必须经过人工审批。"""
+    if approval_policy == ApprovalPolicy.NEVER:
+        return False
+    if approval_policy == ApprovalPolicy.ALWAYS:
+        return True
+    return default_requires_approval or raw_tool_name in approval_tool_names
+
+
 def build_mcp_toolset(
     server_cfg: dict[str, Any],
     *,
     headers: dict[str, str],
     allowed_tool_names: list[str] | None = None,
     blocked_tool_names: list[str] | None = None,
+    approval_tool_names: list[str] | None = None,
+    default_requires_approval: bool = False,
+    approval_policy: str = ApprovalPolicy.ON_RISKY_TOOLS,
     prefix: str | None = None,
     transport_override: Any = None,
 ) -> Any:
-    """构造可挂载到 PydanticAI Agent 的 MCPToolset（支持白名单/黑名单过滤与名称前缀隔离）。"""
+    """构造可挂载到 PydanticAI Agent 的 MCPToolset（支持过滤、审批拦截与名称前缀隔离）。"""
     from pydantic_ai.mcp import FastMCPClient, MCPToolset
 
     timeout = float(max(int(server_cfg.get("timeout_seconds") or 30), 5))
@@ -138,6 +177,23 @@ def build_mcp_toolset(
 
         toolset = toolset.filtered(_filter_tool)
 
+    approval_set = {str(n).strip() for n in (approval_tool_names or []) if str(n).strip()}
+    has_approval = approval_policy != ApprovalPolicy.NEVER and (
+        approval_policy == ApprovalPolicy.ALWAYS or default_requires_approval or bool(approval_set)
+    )
+    if has_approval:
+
+        def _needs_mcp_approval(_ctx: Any, tool_def: Any, _args: dict[str, Any]) -> bool:
+            raw_name = str(getattr(tool_def, "name", ""))
+            return should_require_approval_for_mcp_tool(
+                raw_tool_name=raw_name,
+                default_requires_approval=default_requires_approval,
+                approval_tool_names=approval_set,
+                approval_policy=approval_policy,
+            )
+
+        toolset = toolset.approval_required(_needs_mcp_approval)
+
     if prefix:
         normalized_prefix = prefix[:-1] if prefix.endswith("_") else prefix
         toolset = toolset.prefixed(normalized_prefix)
@@ -159,7 +215,7 @@ async def probe_and_sync_mcp_server(server_row: McpServer) -> dict[str, Any]:
     headers = build_mcp_headers(server_row.auth_type, raw_secret)
 
     try:
-        toolset = build_mcp_toolset(server_cfg, headers=headers)
+        toolset = build_mcp_toolset(server_cfg, headers=headers, approval_policy=ApprovalPolicy.NEVER)
     except ValueError as exc:
         return {
             "ok": False,
@@ -209,11 +265,13 @@ def build_custom_http_toolset(
     tool_specs: list[dict[str, Any]],
     *,
     http_transport: httpx.AsyncBaseTransport | None = None,
+    approval_policy: str = ApprovalPolicy.ON_RISKY_TOOLS,
 ) -> tuple[Any | None, set[str]]:
-    """将快照中启用的自定义 HTTP/Webhook 工具装配为 PydanticAI FunctionToolset。"""
+    """将快照中启用的自定义 HTTP/Webhook 工具装配为 PydanticAI FunctionToolset（高危工具自动包装审批拦截）。"""
     from pydantic_ai import FunctionToolset, Tool
 
     custom_tool_names: set[str] = set()
+    approval_required_names: set[str] = set()
     tools_to_add: list[Tool[Any]] = []
 
     for spec in tool_specs or []:
@@ -315,13 +373,19 @@ def build_custom_http_toolset(
             )
         )
         custom_tool_names.add(tool_code)
+        if should_require_approval_for_http_tool(spec, approval_policy):
+            approval_required_names.add(tool_code)
 
     if not tools_to_add:
         return None, custom_tool_names
 
-    toolset = FunctionToolset(id="custom_http_tools")
+    toolset: Any = FunctionToolset(id="custom_http_tools")
     for t in tools_to_add:
         toolset.add_tool(t)
+    if approval_required_names:
+        toolset = toolset.approval_required(
+            lambda _ctx, tool_def, _args: str(getattr(tool_def, "name", "")) in approval_required_names
+        )
     return toolset, custom_tool_names
 
 
@@ -330,6 +394,7 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
     toolset_entries: list[dict[str, Any]] = []
     tool_source_map: dict[str, str] = {}
     warnings: list[str] = []
+    approval_policy = str((snapshot.get("runtime_settings") or {}).get("approval_policy") or ApprovalPolicy.ON_RISKY_TOOLS)
 
     mcp_specs = snapshot.get("mcp_servers") or []
     if mcp_specs:
@@ -362,11 +427,19 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
                 "timeout_seconds": row.timeout_seconds,
             }
             try:
+                mcp_default_approval = bool(spec.get("default_requires_approval", row.default_requires_approval))
+                mcp_approval_names = list(spec.get("approval_tool_names") or [])
+                has_mcp_approval = approval_policy != ApprovalPolicy.NEVER and (
+                    approval_policy == ApprovalPolicy.ALWAYS or mcp_default_approval or bool(mcp_approval_names)
+                )
                 ts = build_mcp_toolset(
                     server_cfg,
                     headers=headers,
                     allowed_tool_names=spec.get("allowed_tool_names"),
                     blocked_tool_names=spec.get("blocked_tool_names"),
+                    approval_tool_names=mcp_approval_names,
+                    default_requires_approval=mcp_default_approval,
+                    approval_policy=approval_policy,
                     prefix=prefix,
                 )
                 toolset_entries.append(
@@ -376,6 +449,7 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
                         "name": row.name,
                         "code": row.code,
                         "toolset": ts,
+                        "has_approval_tools": has_mcp_approval,
                     }
                 )
                 tool_source_map[prefix] = ToolSourceType.MCP_SERVER
@@ -384,8 +458,16 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
                 logger.warning(msg)
                 warnings.append(msg)
 
-    http_toolset, custom_names = build_custom_http_toolset(snapshot.get("tools") or [])
+    http_specs = snapshot.get("tools") or []
+    http_toolset, custom_names = build_custom_http_toolset(
+        http_specs,
+        approval_policy=approval_policy,
+    )
     if http_toolset is not None:
+        has_http_approval = any(
+            str(s.get("code") or "").strip() in custom_names and should_require_approval_for_http_tool(s, approval_policy)
+            for s in http_specs
+        )
         toolset_entries.append(
             {
                 "kind": "http",
@@ -393,6 +475,7 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
                 "name": "custom_http_tools",
                 "code": "custom_http_tools",
                 "toolset": http_toolset,
+                "has_approval_tools": has_http_approval,
             }
         )
         for name in custom_names:

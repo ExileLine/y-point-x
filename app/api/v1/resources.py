@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : resources.py
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.response import api_response
@@ -22,13 +22,26 @@ from app.services.resources import resource_service
 router = APIRouter(tags=["技能与知识库"])
 
 
-@router.get("/skills", summary="查询技能列表")
+@router.get("/skills", summary="分页查询技能列表")
 async def get_skills(
+    q: str | None = Query(default=None, description="按名称、编码或说明搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回技能最小注册列表。"""
-    return api_response(data=await resource_service.list_skills(db))
+    """分页返回技能注册列表（不含大体积 instructions_markdown）。"""
+    return api_response(data=await resource_service.list_skills(db, q=q, page=page, page_size=page_size))
+
+
+@router.get("/skills/{skill_uid}", summary="查询技能详情")
+async def get_skill_detail(
+    skill_uid: str,
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """返回指定技能完整详情（包含完整 instructions_markdown）。"""
+    return api_response(data=await resource_service.get_skill_detail(db, skill_uid))
 
 
 @router.post("/skills", summary="注册技能")
@@ -63,13 +76,16 @@ async def delete_skill(
     return api_response(code=204)
 
 
-@router.get("/knowledge-bases", summary="查询知识库列表")
+@router.get("/knowledge-bases", summary="分页查询知识库列表")
 async def get_knowledge_bases(
+    q: str | None = Query(default=None, description="按名称、编码或说明搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回知识库最小注册列表。"""
-    return api_response(data=await resource_service.list_knowledge_bases(db))
+    """分页返回知识库注册列表。"""
+    return api_response(data=await resource_service.list_knowledge_bases(db, q=q, page=page, page_size=page_size))
 
 
 @router.post("/knowledge-bases", summary="注册知识库")
@@ -104,14 +120,17 @@ async def delete_knowledge_base(
     return api_response(code=204)
 
 
-@router.get("/knowledge-bases/{kb_uid}/documents", summary="查询知识库文档列表")
+@router.get("/knowledge-bases/{kb_uid}/documents", summary="分页查询知识库文档列表")
 async def list_kb_documents(
     kb_uid: str,
+    q: str | None = Query(default=None, description="按文件名关键词搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回指定知识库下已入库的文档列表。"""
-    return api_response(data=await rag_service.list_kb_documents(db, kb_uid))
+    """分页返回指定知识库下已入库的文档列表。"""
+    return api_response(data=await rag_service.list_kb_documents(db, kb_uid, q=q, page=page, page_size=page_size))
 
 
 @router.post("/knowledge-bases/{kb_uid}/documents", summary="上传知识库文档并自动切片索引")
@@ -135,15 +154,17 @@ async def upload_kb_document(
     return api_response(http_code=201, code=201, data=data, message="文档已解析入库")
 
 
-@router.get("/knowledge-bases/{kb_uid}/documents/{doc_uid}/chunks", summary="查看文档切片明细")
+@router.get("/knowledge-bases/{kb_uid}/documents/{doc_uid}/chunks", summary="分页查看文档切片明细")
 async def list_kb_document_chunks(
     kb_uid: str,
     doc_uid: str,
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=50, ge=1, le=200, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回指定文档的全部切片文本与向量状态。"""
-    return api_response(data=await rag_service.list_document_chunks(db, kb_uid, doc_uid))
+    """分页返回指定文档的切片文本与向量状态。"""
+    return api_response(data=await rag_service.list_document_chunks(db, kb_uid, doc_uid, page=page, page_size=page_size))
 
 
 @router.delete("/knowledge-bases/{kb_uid}/documents/{doc_uid}", summary="删除知识库文档")

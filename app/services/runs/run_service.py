@@ -5,10 +5,11 @@
 from typing import Any
 
 import shortuuid
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.core.enums import (
     InterruptState,
     MessageRole,
@@ -132,13 +133,57 @@ async def submit_or_resume_run(
             int_row.resolved_by_user_id = user_id
             int_row.resolved_at = shanghai_now(naive=True)
 
-        run_row.state = RunState.RUNNING
+        await db.flush()
+        remaining_pending = (
+            await db.execute(
+                select(RunInterrupt)
+                .where(
+                    RunInterrupt.root_run_uid == run_row.root_run_uid,
+                    RunInterrupt.state == InterruptState.PENDING,
+                    RunInterrupt.is_deleted == 0,
+                )
+                .order_by(RunInterrupt.id.asc())
+            )
+        ).scalars().all()
+
         last_event = (
             await db.execute(
                 select(RunEvent.seq).where(RunEvent.root_run_uid == run_row.root_run_uid).order_by(RunEvent.seq.desc()).limit(1)
             )
         ).scalar()
         start_after_seq = int(last_event or 0)
+
+        if remaining_pending:
+            run_row.state = RunState.WAITING_RESUME
+            await db.commit()
+            remaining_payload = [
+                {
+                    "interrupt_uid": i.interrupt_uid,
+                    "run_uid": i.run_uid,
+                    "tool_call_id": i.tool_call_id,
+                    "kind": i.kind,
+                    "state": i.state,
+                    "title": i.title,
+                    "prompt_text": i.prompt_text,
+                    "request_payload": i.request_payload_json or {},
+                }
+                for i in remaining_pending
+            ]
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=run_row.root_run_uid,
+                run_uid=run_row.run_uid,
+                payload=ag_ui_mapper.state_delta([{"op": "replace", "path": "/interrupts", "value": remaining_payload}]),
+            )
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=run_row.root_run_uid,
+                run_uid=run_row.run_uid,
+                payload=ag_ui_mapper.run_finished(session_uid, run_row.root_run_uid, result={"outcome": "waiting_resume"}),
+            )
+            return run_row, start_after_seq
+
+        run_row.state = RunState.RUNNING
         await db.commit()
 
         await run_event_bus.publish(
@@ -148,7 +193,7 @@ async def submit_or_resume_run(
             payload=ag_ui_mapper.state_delta(
                 [
                     {
-                        "op": "add",
+                        "op": "replace",
                         "path": "/interrupts",
                         "value": [],
                     },
@@ -257,27 +302,44 @@ async def submit_or_resume_run(
     return run_row, 0
 
 
-async def list_runs(db: AsyncSession, user_id: int, state: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-    """查询当前用户的顶层运行实例列表。"""
-    session_uids = (
-        await db.execute(select(AgentSession.session_uid).where(AgentSession.user_id == user_id, AgentSession.is_deleted == 0))
-    ).scalars().all()
-    if not session_uids:
-        return []
+async def list_runs(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    state: str | None = None,
+    session_uid: str | None = None,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询当前用户的顶层运行实例列表，支持状态、会话与关键词筛选。"""
     stmt = (
         select(AgentRun)
+        .join(AgentSession, AgentRun.session_uid == AgentSession.session_uid)
         .where(
-            AgentRun.session_uid.in_(session_uids),
+            AgentSession.user_id == user_id,
+            AgentSession.is_deleted == 0,
             AgentRun.run_kind == RunKind.ROOT,
             AgentRun.is_deleted == 0,
         )
-        .order_by(AgentRun.id.desc())
-        .limit(limit)
     )
     if state:
         stmt = stmt.where(AgentRun.state == state)
-    rows = (await db.execute(stmt)).scalars().all()
-    return [_serialize_run(r) for r in rows]
+    if session_uid:
+        stmt = stmt.where(AgentRun.session_uid == session_uid)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                AgentRun.run_uid.ilike(pat),
+                AgentRun.agent_name.ilike(pat),
+                AgentRun.output_summary.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(AgentRun.id.desc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_run(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
 async def get_run_tree(db: AsyncSession, user_id: int, run_uid: str) -> dict[str, Any]:

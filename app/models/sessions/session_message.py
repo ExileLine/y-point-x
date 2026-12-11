@@ -20,6 +20,7 @@ class SessionMessage(CustomBaseModel):
         Index("uq_yp_session_message_seq", "session_uid", "seq", unique=True),
         Index("idx_yp_session_message_run", "run_uid", "seq"),
         Index("idx_yp_session_message_vis", "session_uid", "visibility", "seq"),
+        Index("idx_yp_session_message_vis_del", "session_uid", "visibility", "is_deleted", "seq"),
         {
             "comment": "会话消息记录表",
         },

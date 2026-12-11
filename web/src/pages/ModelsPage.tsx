@@ -9,6 +9,7 @@ import {
   type DiscoveredModelItem,
   type ModelConfigItem,
   type ModelProviderItem,
+  type PaginatedResult,
   type ProviderModelDiscoveryResult,
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
@@ -16,7 +17,14 @@ import { StatusBadge } from "../components/StatusBadge";
 export default function ModelsPage() {
   const { message } = AntdApp.useApp();
   const [providers, setProviders] = useState<ModelProviderItem[]>([]);
+  const [providersTotal, setProvidersTotal] = useState(0);
+  const [providersPage, setProvidersPage] = useState(1);
+  const [providersPageSize, setProvidersPageSize] = useState(20);
+  const [allProviders, setAllProviders] = useState<ModelProviderItem[]>([]);
   const [models, setModels] = useState<ModelConfigItem[]>([]);
+  const [modelsTotal, setModelsTotal] = useState(0);
+  const [modelsPage, setModelsPage] = useState(1);
+  const [modelsPageSize, setModelsPageSize] = useState(20);
   const [loading, setLoading] = useState(true);
   const [providerModal, setProviderModal] = useState(false);
   const [editingProvider, setEditingProvider] = useState<ModelProviderItem | null>(null);
@@ -34,27 +42,35 @@ export default function ModelsPage() {
 
   const providerMap = useMemo(() => {
     const map = new Map<string, ModelProviderItem>();
-    for (const p of providers) {
+    for (const p of allProviders.length ? allProviders : providers) {
       map.set(p.provider_uid, p);
     }
     return map;
-  }, [providers]);
+  }, [allProviders, providers]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [pList, mList] = await Promise.all([
-        request<ModelProviderItem[]>("/api/v1/llm/providers"),
-        request<ModelConfigItem[]>("/api/v1/llm/models"),
+      const [pPage, mPage, allPPage] = await Promise.all([
+        request<PaginatedResult<ModelProviderItem>>(
+          `/api/v1/llm/providers?page=${providersPage}&page_size=${providersPageSize}`,
+        ),
+        request<PaginatedResult<ModelConfigItem>>(
+          `/api/v1/llm/models?page=${modelsPage}&page_size=${modelsPageSize}`,
+        ),
+        request<PaginatedResult<ModelProviderItem>>("/api/v1/llm/providers?page=1&page_size=100"),
       ]);
-      setProviders(pList);
-      setModels(mList);
+      setProviders(pPage.items);
+      setProvidersTotal(pPage.total);
+      setAllProviders(allPPage.items);
+      setModels(mPage.items);
+      setModelsTotal(mPage.total);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "加载模型配置失败");
     } finally {
       setLoading(false);
     }
-  }, [message]);
+  }, [message, modelsPage, modelsPageSize, providersPage, providersPageSize]);
 
   useEffect(() => {
     loadData();
@@ -329,13 +345,27 @@ export default function ModelsPage() {
             items={[
               {
                 key: "providers",
-                label: `模型供应商 (${providers.length})`,
+                label: `模型供应商 (${providersTotal})`,
                 children: (
                   <Table<ModelProviderItem>
                     rowKey="provider_uid"
                     loading={loading}
                     dataSource={providers}
-                    pagination={false}
+                    pagination={
+                      providersTotal > providersPageSize
+                        ? {
+                            current: providersPage,
+                            pageSize: providersPageSize,
+                            total: providersTotal,
+                            showSizeChanger: true,
+                            showTotal: (t) => `共 ${t} 个`,
+                            onChange: (p, ps) => {
+                              setProvidersPage(ps !== providersPageSize ? 1 : p);
+                              setProvidersPageSize(ps);
+                            },
+                          }
+                        : false
+                    }
                     columns={[
                       {
                         title: "供应商",
@@ -397,13 +427,27 @@ export default function ModelsPage() {
               },
               {
                 key: "models",
-                label: `模型目录 (${models.length})`,
+                label: `模型目录 (${modelsTotal})`,
                 children: (
                   <Table<ModelConfigItem>
                     rowKey="model_uid"
                     loading={loading}
                     dataSource={models}
-                    pagination={false}
+                    pagination={
+                      modelsTotal > modelsPageSize
+                        ? {
+                            current: modelsPage,
+                            pageSize: modelsPageSize,
+                            total: modelsTotal,
+                            showSizeChanger: true,
+                            showTotal: (t) => `共 ${t} 个`,
+                            onChange: (p, ps) => {
+                              setModelsPage(ps !== modelsPageSize ? 1 : p);
+                              setModelsPageSize(ps);
+                            },
+                          }
+                        : false
+                    }
                     columns={[
                       {
                         title: "模型名称",

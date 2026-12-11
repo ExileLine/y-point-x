@@ -7,14 +7,17 @@ import {
   Form,
   Input,
   Modal,
+  Pagination,
   Popconfirm,
+  Segmented,
   Select,
   Space,
+  Spin,
   Switch,
   Table,
   Tag,
 } from "antd";
-import { BookOpen, Eye, FileUp, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { BookOpen, Eye, FileUp, LayoutGrid, List, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
@@ -26,6 +29,7 @@ import {
   type KbDocumentItem,
   type KbRetrieveResult,
   type ModelConfigItem,
+  type PaginatedResult,
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
@@ -45,9 +49,14 @@ interface KbRow {
 export default function KnowledgeBasesPage() {
   const { message } = AntdApp.useApp();
   const [kbs, setKbs] = useState<KbRow[]>([]);
+  const [kbTotal, setKbTotal] = useState(0);
+  const [kbPage, setKbPage] = useState(1);
+  const [kbPageSize, setKbPageSize] = useState(12);
   const [models, setModels] = useState<ModelConfigItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const [appliedQuery, setAppliedQuery] = useState("");
+  const [viewMode, setViewMode] = useState<"card" | "table">("card");
 
   const [kbOpen, setKbOpen] = useState(false);
   const [editingKb, setEditingKb] = useState<KbRow | null>(null);
@@ -56,11 +65,17 @@ export default function KnowledgeBasesPage() {
 
   const [activeKb, setActiveKb] = useState<KbRow | null>(null);
   const [kbDocs, setKbDocs] = useState<KbDocumentItem[]>([]);
+  const [kbDocsTotal, setKbDocsTotal] = useState(0);
+  const [kbDocsPage, setKbDocsPage] = useState(1);
+  const [kbDocsPageSize, setKbDocsPageSize] = useState(20);
   const [loadingKbDocs, setLoadingKbDocs] = useState(false);
   const [uploadingDoc, setUploadingDoc] = useState(false);
   const [reindexingKb, setReindexingKb] = useState(false);
   const [inspectDoc, setInspectDoc] = useState<KbDocumentItem | null>(null);
   const [docChunks, setDocChunks] = useState<KbChunkItem[]>([]);
+  const [docChunksTotal, setDocChunksTotal] = useState(0);
+  const [docChunksPage, setDocChunksPage] = useState(1);
+  const [docChunksPageSize, setDocChunksPageSize] = useState(50);
   const [loadingChunks, setLoadingChunks] = useState(false);
   const [retrieveQuery, setRetrieveQuery] = useState("");
   const [retrieving, setRetrieving] = useState(false);
@@ -79,35 +94,31 @@ export default function KnowledgeBasesPage() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [kList, mList] = await Promise.all([
-        request<KbRow[]>("/api/v1/knowledge-bases"),
-        request<ModelConfigItem[]>("/api/v1/llm/models"),
+      const params = new URLSearchParams();
+      params.set("page", String(kbPage));
+      params.set("page_size", String(kbPageSize));
+      if (appliedQuery) {
+        params.set("q", appliedQuery);
+      }
+      const [kPage, mPage] = await Promise.all([
+        request<PaginatedResult<KbRow>>(`/api/v1/knowledge-bases?${params.toString()}`),
+        request<PaginatedResult<ModelConfigItem>>("/api/v1/llm/models?page=1&page_size=100"),
       ]);
-      setKbs(kList);
-      setModels(mList);
+      setKbs(kPage.items);
+      setKbTotal(kPage.total);
+      setModels(mPage.items);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "加载知识库列表失败");
     } finally {
       setLoading(false);
     }
-  }, [message]);
+  }, [appliedQuery, kbPage, kbPageSize, message]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  const filteredKbs = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) {
-      return kbs;
-    }
-    return kbs.filter(
-      (k) =>
-        k.name.toLowerCase().includes(q) ||
-        k.code.toLowerCase().includes(q) ||
-        (k.description || "").toLowerCase().includes(q),
-    );
-  }, [kbs, search]);
+  const filteredKbs = kbs;
 
   const openCreateKbModal = () => {
     setEditingKb(null);
@@ -188,11 +199,16 @@ export default function KnowledgeBasesPage() {
   };
 
   const loadKbDocuments = useCallback(
-    async (kbUid: string) => {
+    async (kbUid: string, nextPage = 1, nextPageSize = 20) => {
       setLoadingKbDocs(true);
       try {
-        const docs = await request<KbDocumentItem[]>(`/api/v1/knowledge-bases/${kbUid}/documents`);
-        setKbDocs(docs);
+        const res = await request<PaginatedResult<KbDocumentItem>>(
+          `/api/v1/knowledge-bases/${kbUid}/documents?page=${nextPage}&page_size=${nextPageSize}`,
+        );
+        setKbDocs(res.items);
+        setKbDocsTotal(res.total);
+        setKbDocsPage(res.page);
+        setKbDocsPageSize(res.page_size);
       } catch (err) {
         message.error(err instanceof ApiError ? err.message : "加载知识库文档失败");
       } finally {
@@ -205,9 +221,11 @@ export default function KnowledgeBasesPage() {
   const openKbDrawer = (row: KbRow) => {
     setActiveKb(row);
     setKbDocs([]);
+    setKbDocsTotal(0);
+    setKbDocsPage(1);
     setRetrieveQuery("");
     setRetrieveResult(null);
-    void loadKbDocuments(row.kb_uid);
+    void loadKbDocuments(row.kb_uid, 1, kbDocsPageSize);
   };
 
   const handleUploadKbFiles = async (files: FileList | null) => {
@@ -247,14 +265,19 @@ export default function KnowledgeBasesPage() {
     }
   };
 
-  const handleViewDocChunks = async (doc: KbDocumentItem) => {
+  const handleViewDocChunks = async (doc: KbDocumentItem, nextPage = 1, nextPageSize = 50) => {
     if (!activeKb) return;
     setInspectDoc(doc);
     setDocChunks([]);
     setLoadingChunks(true);
     try {
-      const list = await request<KbChunkItem[]>(`/api/v1/knowledge-bases/${activeKb.kb_uid}/documents/${doc.doc_uid}/chunks`);
-      setDocChunks(list);
+      const res = await request<PaginatedResult<KbChunkItem>>(
+        `/api/v1/knowledge-bases/${activeKb.kb_uid}/documents/${doc.doc_uid}/chunks?page=${nextPage}&page_size=${nextPageSize}`,
+      );
+      setDocChunks(res.items);
+      setDocChunksTotal(res.total);
+      setDocChunksPage(res.page);
+      setDocChunksPageSize(res.page_size);
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : "读取分块失败");
     } finally {
@@ -309,21 +332,171 @@ export default function KnowledgeBasesPage() {
         </div>
 
         <div className="yp-panel">
-          <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <Input.Search
               allowClear
               placeholder="搜索知识库名称、编码或说明"
               style={{ maxWidth: 340 }}
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setSearch(v);
+                if (!v.trim() && appliedQuery) {
+                  setAppliedQuery("");
+                  setKbPage(1);
+                }
+              }}
+              onSearch={(v) => {
+                setAppliedQuery(v.trim());
+                setKbPage(1);
+              }}
+            />
+            <Segmented
+              value={viewMode}
+              onChange={(val) => setViewMode(val as "card" | "table")}
+              options={[
+                {
+                  value: "card",
+                  label: (
+                    <Space size={4}>
+                      <LayoutGrid size={13} />
+                      <span>卡片</span>
+                    </Space>
+                  ),
+                },
+                {
+                  value: "table",
+                  label: (
+                    <Space size={4}>
+                      <List size={13} />
+                      <span>表格</span>
+                    </Space>
+                  ),
+                },
+              ]}
             />
           </div>
 
-          <Table<KbRow>
+          {viewMode === "card" ? (
+            loading ? (
+              <div style={{ padding: "48px 0", textAlign: "center" }}>
+                <Spin />
+              </div>
+            ) : filteredKbs.length === 0 ? (
+              <Empty description="暂无匹配的知识库" style={{ padding: "40px 0" }} />
+            ) : (
+              <>
+              <div className="yp-agent-grid">
+                {filteredKbs.map((row) => {
+                  const embModel = row.embedding_model_uid ? modelMap.get(row.embedding_model_uid) : null;
+                  return (
+                    <div key={row.kb_uid} className="yp-agent-card">
+                      <div className="yp-agent-card-head">
+                        <div className="yp-agent-card-title-wrap">
+                          <span className="yp-agent-card-icon">
+                            <BookOpen size={16} />
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span className="yp-agent-card-name" title={row.name}>
+                                {row.name}
+                              </span>
+                              {row.allow_auto_match ? (
+                                <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                                  自动匹配
+                                </Tag>
+                              ) : (
+                                <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
+                              )}
+                            </Space>
+                          </div>
+                        </div>
+                        <StatusBadge value={row.state} />
+                      </div>
+
+                      <div className="yp-agent-card-meta yp-mono">
+                        <span>{row.code}</span>
+                        <span>·</span>
+                        <span>{row.document_count} 篇文档</span>
+                        <span>·</span>
+                        <span>{row.default_retrieval_mode}</span>
+                      </div>
+
+                      <div className="yp-agent-card-desc" title={row.description || "未填写说明"}>
+                        {row.description || "未填写说明"}
+                      </div>
+
+                      <Space size={4} wrap>
+                        {row.embedding_model_uid ? (
+                          <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+                            {embModel ? embModel.display_name : row.embedding_model_uid}
+                          </Tag>
+                        ) : (
+                          <Tag style={{ marginInlineEnd: 0 }}>仅关键词 BM25</Tag>
+                        )}
+                        {!row.is_enabled ? <StatusBadge value="disabled" /> : null}
+                      </Space>
+
+                      <div className="yp-agent-card-footer">
+                        <Space size={4}>
+                          <Button
+                            type="primary"
+                            ghost
+                            size="small"
+                            icon={<BookOpen size={13} />}
+                            onClick={() => openKbDrawer(row)}
+                          >
+                            文档与召回
+                          </Button>
+                          <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditKbModal(row)}>
+                            编辑
+                          </Button>
+                        </Space>
+                        <Popconfirm title={`确定删除知识库「${row.name}」吗？`} onConfirm={() => handleDeleteKb(row.kb_uid)}>
+                          <Button type="text" danger size="small" icon={<Trash2 size={13} />}>
+                            删除
+                          </Button>
+                        </Popconfirm>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {kbTotal > kbPageSize ? (
+                <div style={{ marginTop: 16, display: "flex", justifyContent: "flex-end" }}>
+                  <Pagination
+                    current={kbPage}
+                    pageSize={kbPageSize}
+                    total={kbTotal}
+                    showSizeChanger
+                    pageSizeOptions={[12, 24, 48]}
+                    showTotal={(t) => `共 ${t} 个`}
+                    onChange={(p, ps) => {
+                      setKbPage(ps !== kbPageSize ? 1 : p);
+                      setKbPageSize(ps);
+                    }}
+                  />
+                </div>
+              ) : null}
+              </>
+            )
+          ) : (
+            <Table<KbRow>
             rowKey="kb_uid"
             loading={loading}
             dataSource={filteredKbs}
-            pagination={false}
+            pagination={{
+              current: kbPage,
+              pageSize: kbPageSize,
+              total: kbTotal,
+              showSizeChanger: true,
+              pageSizeOptions: [12, 24, 48],
+              showTotal: (t) => `共 ${t} 个`,
+              onChange: (p, ps) => {
+                setKbPage(ps !== kbPageSize ? 1 : p);
+                setKbPageSize(ps);
+              },
+            }}
             columns={[
               {
                 title: "名称",
@@ -382,6 +555,7 @@ export default function KnowledgeBasesPage() {
               },
             ]}
           />
+          )}
         </div>
 
         <Modal
@@ -498,7 +672,23 @@ export default function KnowledgeBasesPage() {
                 size="small"
                 loading={loadingKbDocs}
                 dataSource={kbDocs}
-                pagination={false}
+                pagination={
+                  kbDocsTotal > kbDocsPageSize
+                    ? {
+                        current: kbDocsPage,
+                        pageSize: kbDocsPageSize,
+                        total: kbDocsTotal,
+                        size: "small",
+                        showSizeChanger: true,
+                        showTotal: (t) => `共 ${t} 篇`,
+                        onChange: (p, ps) => {
+                          if (activeKb) {
+                            void loadKbDocuments(activeKb.kb_uid, ps !== kbDocsPageSize ? 1 : p, ps);
+                          }
+                        },
+                      }
+                    : false
+                }
                 locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无文档，点击上方「上传文档」入库" /> }}
                 columns={[
                   {
@@ -610,9 +800,23 @@ export default function KnowledgeBasesPage() {
         </Drawer>
 
         <Modal
-          title={inspectDoc ? `${inspectDoc.filename} · 分块预览 (${docChunks.length})` : "分块预览"}
+          title={inspectDoc ? `${inspectDoc.filename} · 分块预览 (${docChunksTotal})` : "分块预览"}
           open={Boolean(inspectDoc)}
-          footer={null}
+          footer={
+            inspectDoc && docChunksTotal > docChunksPageSize ? (
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <Pagination
+                  size="small"
+                  current={docChunksPage}
+                  pageSize={docChunksPageSize}
+                  total={docChunksTotal}
+                  showSizeChanger={false}
+                  showTotal={(t) => `共 ${t} 块`}
+                  onChange={(p) => void handleViewDocChunks(inspectDoc, p, docChunksPageSize)}
+                />
+              </div>
+            ) : null
+          }
           onCancel={() => setInspectDoc(null)}
           width={680}
         >

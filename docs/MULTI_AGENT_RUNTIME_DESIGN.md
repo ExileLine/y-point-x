@@ -1047,7 +1047,7 @@ Phase 1 已将运行时与配置解耦（通过 `agent_run.agent_config_snapshot
 
 ## 11. 最终落地与迭代变更记录（As-Built Summary）
 
-截至 2026-12-11，Phase 1、Phase 2 与 Phase 3（3A / 3B / 3C）核心能力已全部落地并验证通过，以下记录实现阶段相对初版设计的关键演进：
+截至 2026-12-11，Phase 1、Phase 2、Phase 3（3A / 3B / 3C）与 Phase 4（4A / 4B / 4C）全路线核心能力已全部落地并验证通过，以下记录实现阶段相对初版设计的关键演进：
 
 1. **数据库统一前缀与实际表清单（共 25 张 `yp_*` 表）**：
    - `app/models/base.py` 统一设置 `TABLE_PREFIX = "yp_"`，通过 8 份规范 Alembic 迁移（`645d6a1df0af` → `63a58f7673d8` → `d4ea484c477f` → `7fdd341baf01` → `d0ee88568eb0` → `e9799d00a1f6` → `168de747305d` → `94f0723bdc6f`）维护。
@@ -1068,6 +1068,8 @@ Phase 1 已将运行时与配置解耦（通过 `agent_run.agent_config_snapshot
    - **Phase 3B（真实附件解析 + 多模态视觉）**：`app/services/attachments/attachment_service.py` 与 `/api/v1/attachments` 支持 TXT/MD/代码/DOCX/PDF 正文提取与图片校验，通过 PydanticAI `BinaryContent` 透传多模态视觉输入并统计真实 `attachments` / `images` 字节与 Token，前端支持拖拽上传、截图 `Cmd+V` 粘贴与图片大图预览。
    - **Phase 3C（知识库 RAG + 本地 Ollama Embedding + 两层路由 + 原文引用溯源）**：`app/services/knowledge/rag_service.py` 实现段落智能切分、OpenAI 兼容 `/v1/embeddings`（实测打通本地 Ollama `embeddinggemma:latest` 768 维向量）+ 中英双语 BM25 混合召回及无向量自动降级；`app/runtime/engine/kb_matcher.py` 实现知识库两层决策路由与 Run Inspector `kb_routing` 展示；运行时通过 `search_knowledge_base` 沉淀 `kb_citations`，前端渲染正文内联可点击 `[1]` 角标、底部「参考文档」来源区及右侧全文上下文高亮定位预览抽屉。
    - **Skills 两层决策路由与独立导航**：`app/runtime/engine/skill_matcher.py` 统一实现「手动勾选常驻/Agent 绑定必选 + 按消息自动匹配 Top-2 按需加载（`on_demand`）」两层路由，在 Run Inspector 展示 `skill_routing`，前端侧边栏拆分为独立的「工具与 MCP」「技能 Skills」「知识库」一级菜单。
-   - 自动化测试已覆盖 **45 项**后端单测与集成测试（`tests/test_multi_agent_runtime.py`）。
-7. **Phase 4 后续规划**：
-   - 高危自定义 HTTP/MCP 工具真实人机审批暂停/恢复、长会话自动上下文压缩（Context Compaction）、前端 API Key 管理页与生产部署脚本（Docker Compose / PostgreSQL / Redis）。
+7. **Phase 4A / 4B / 4C 全链路收官**：
+   - **Phase 4A（真实高危工具人机审批暂停/恢复）**：`app/runtime/harness/external_toolsets.py` 接入 PydanticAI v2 原生 `.approval_required(...)` 拦截高危 HTTP 工具（`write_destructive` / `external_side_effect` 或开启默认审批）与受控 MCP 工具；`app/runtime/engine/pydantic_runner.py` 启用 `output_type=[str, DeferredToolRequests]`，将 `ModelMessagesTypeAdapter` 完整消息状态持久化到 `AgentRun.input_payload_json["deferred_messages_json"]`，创建 `RunInterrupt` + `RunToolInvocation(WAITING_APPROVAL)`；支持多中断批量审批并通过 `DeferredToolResults(approvals=...)` 无缝恢复执行，前端审批卡片展示工具徽章与格式化 JSON 入参。
+   - **Phase 4B（长会话自动/手动上下文压缩 Context Compaction）**：新增 `app/runtime/recovery/context_compactor.py`，复用 `yp_agent_session.context_summary` 与 `metadata_json["compaction"]`（零数据库迁移），按用户轮次边界自动或手动压缩早期历史为结构化摘要（25s LLM 摘要 + 抽取式兜底），`AgentFactory` 注入摘要且 `PydanticRunner` 仅回放 `seq > compacted_up_to_seq`；暴露 `POST / DELETE /api/v1/sessions/{session_uid}/compact`，前端支持顶部一键压缩与消息流内联可折叠摘要锚点（支持更新压缩与恢复全文）。
+   - **Phase 4C（前端 API Keys 管理页 + 生产部署脚手架）**：新增 `web/src/pages/ApiKeysPage.tsx`（`/api-keys` 路由与侧边栏入口，支持 `yp_sk_` 创建、一次性明文展示与 Quickstart 示例、过期状态与吊销）；交付 `Dockerfile`、`scripts/docker_entrypoint.sh`、`web/Dockerfile`、`web/nginx.conf`（AG-UI SSE 零缓冲）、`docker-compose.yml`（PostgreSQL + Redis + 宿主机 Ollama `host.docker.internal` 互通）、`.env.docker.example` 及 [DEPLOYMENT.md](./DEPLOYMENT.md)。
+   - 自动化测试已覆盖 **47 项**后端单测与集成测试（`tests/test_multi_agent_runtime.py`）。

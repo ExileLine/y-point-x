@@ -6,12 +6,13 @@ from typing import Any
 
 import httpx
 import shortuuid
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import ModelProviderType
 from app.core.security import decrypt_secret, encrypt_secret, mask_secret
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
 from app.schemas.llm.llm import (
@@ -62,11 +63,28 @@ def _serialize_model(item: ModelConfig) -> dict:
     }
 
 
-async def list_providers(db: AsyncSession) -> list[dict]:
-    """查询全部未删除的模型供应商列表。"""
-    stmt = select(ModelProvider).where(ModelProvider.is_deleted == 0).order_by(ModelProvider.is_default.desc(), ModelProvider.id.asc())
-    rows = (await db.execute(stmt)).scalars().all()
-    return [_serialize_provider(r) for r in rows]
+async def list_providers(
+    db: AsyncSession,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询未删除的模型供应商列表。"""
+    stmt = select(ModelProvider).where(ModelProvider.is_deleted == 0)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                ModelProvider.name.ilike(pat),
+                ModelProvider.code.ilike(pat),
+                ModelProvider.base_url.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(ModelProvider.is_default.desc(), ModelProvider.id.asc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_provider(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
 async def create_provider(db: AsyncSession, payload: ModelProviderCreateIn, owner_id: int) -> dict:
@@ -425,14 +443,30 @@ async def discover_provider_models(db: AsyncSession, provider_uid: str) -> dict:
     }
 
 
-async def list_models(db: AsyncSession, provider_uid: str | None = None) -> list[dict]:
-    """查询模型目录列表。"""
+async def list_models(
+    db: AsyncSession,
+    provider_uid: str | None = None,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询模型目录列表。"""
     stmt = select(ModelConfig).where(ModelConfig.is_deleted == 0)
     if provider_uid:
         stmt = stmt.where(ModelConfig.provider_uid == provider_uid)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                ModelConfig.display_name.ilike(pat),
+                ModelConfig.model_code.ilike(pat),
+            )
+        )
     stmt = stmt.order_by(ModelConfig.is_default.desc(), ModelConfig.sort_order.asc(), ModelConfig.id.asc())
-    rows = (await db.execute(stmt)).scalars().all()
-    return [_serialize_model(r) for r in rows]
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_model(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
 async def create_model(db: AsyncSession, payload: ModelConfigCreateIn) -> dict:

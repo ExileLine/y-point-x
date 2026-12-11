@@ -2,12 +2,15 @@
 # @Author  : yangyuexiong
 # @File    : session_service.py
 
+from typing import Any
+
 import shortuuid
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import InterruptState, MessageRole, MessageVisibility, SessionState
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.agents.agent_profile import AgentProfile
 from app.models.base import shanghai_now
 from app.models.runs.agent_run import AgentRun
@@ -17,7 +20,9 @@ from app.models.runs.run_plan_task import RunPlanTask
 from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.session_message import SessionMessage
+from app.runtime.recovery.context_compactor import clear_session_compaction, compact_session_context
 from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionUpdateIn
+from app.services.agents.agent_service import build_agent_config_snapshot
 
 
 def _serialize_session(item: AgentSession, agent_map: dict[str, AgentProfile] | None = None) -> dict:
@@ -69,15 +74,51 @@ async def _resolve_default_agent_uid(db: AsyncSession, explicit_uid: str | None)
     return default_row.agent_uid
 
 
-async def list_sessions(db: AsyncSession, user_id: int, agent_uid: str | None = None) -> list[dict]:
-    """查询当前用户的会话列表，支持按归属 Agent 筛选。"""
+def _serialize_session_message(m: SessionMessage, run_usage_map: dict[str, dict]) -> dict[str, Any]:
+    """序列化单条公开会话消息，自动回填对应 Run 的 Token 用量。"""
+    return {
+        "message_uid": m.message_uid,
+        "run_uid": m.run_uid,
+        "root_run_uid": m.root_run_uid,
+        "seq": m.seq,
+        "role": m.role,
+        "state": m.state,
+        "content_text": m.content_text,
+        "reasoning_text": m.reasoning_text,
+        "parts_json": m.parts_json or [],
+        "repair_action": m.repair_action,
+        "token_usage": (m.token_usage_json or None)
+        or (run_usage_map.get(m.run_uid) if m.role == "assistant" and m.run_uid else None),
+        "feedback": m.feedback_json or None,
+        "create_time": m.create_time.strftime("%Y-%m-%d %H:%M:%S") if m.create_time else None,
+    }
+
+
+async def list_sessions(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    agent_uid: str | None = None,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询当前用户的会话列表，支持按归属 Agent 筛选与标题关键词搜索。"""
     stmt = select(AgentSession).where(AgentSession.user_id == user_id, AgentSession.is_deleted == 0)
     if agent_uid:
         stmt = stmt.where(AgentSession.default_agent_uid == agent_uid)
+    keyword = (q or "").strip()
+    if keyword:
+        stmt = stmt.where(AgentSession.title.ilike(f"%{keyword}%"))
     stmt = stmt.order_by(AgentSession.update_time.desc(), AgentSession.id.desc())
-    rows = (await db.execute(stmt)).scalars().all()
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     agent_map = await _load_agent_map(db, {r.default_agent_uid for r in rows})
-    return [_serialize_session(r, agent_map) for r in rows]
+    return build_page_result(
+        [_serialize_session(r, agent_map) for r in rows],
+        total=total,
+        page=safe_page,
+        page_size=safe_size,
+    )
 
 
 async def create_session(db: AsyncSession, user_id: int, payload: SessionCreateIn) -> dict:
@@ -139,8 +180,8 @@ async def delete_session(db: AsyncSession, user_id: int, session_uid: str) -> No
     await db.commit()
 
 
-async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str) -> dict:
-    """查询会话完整快照（含公开消息、最近 Run 的任务拆解、产物与待处理中断）。"""
+async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str, *, message_limit: int = 50) -> dict:
+    """查询会话快照（默认返回最近 message_limit 条公开消息 + 游标元数据、任务拆解、产物与待处理中断）。"""
     item = (
         await db.execute(
             select(AgentSession).where(
@@ -153,17 +194,24 @@ async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str) -
     if not item:
         raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
 
-    msgs = (
+    safe_limit = max(1, min(int(message_limit), 200))
+    msg_filter = (
+        SessionMessage.session_uid == session_uid,
+        SessionMessage.visibility == MessageVisibility.PUBLIC,
+        SessionMessage.is_deleted == 0,
+    )
+    total_messages = int((await db.execute(select(func.count(SessionMessage.id)).where(*msg_filter))).scalar() or 0)
+    fetched_msgs = (
         await db.execute(
             select(SessionMessage)
-            .where(
-                SessionMessage.session_uid == session_uid,
-                SessionMessage.visibility == MessageVisibility.PUBLIC,
-                SessionMessage.is_deleted == 0,
-            )
-            .order_by(SessionMessage.seq.asc())
+            .where(*msg_filter)
+            .order_by(SessionMessage.seq.desc())
+            .limit(safe_limit + 1)
         )
     ).scalars().all()
+    has_more_messages = len(fetched_msgs) > safe_limit
+    msgs = list(reversed(fetched_msgs[:safe_limit]))
+    earliest_message_seq = msgs[0].seq if msgs else None
 
     artifacts = (
         await db.execute(
@@ -281,25 +329,10 @@ async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str) -
         "total_output_tokens": total_output_tokens,
         "total_tokens": total_tokens,
     }
-    data["messages"] = [
-        {
-            "message_uid": m.message_uid,
-            "run_uid": m.run_uid,
-            "root_run_uid": m.root_run_uid,
-            "seq": m.seq,
-            "role": m.role,
-            "state": m.state,
-            "content_text": m.content_text,
-            "reasoning_text": m.reasoning_text,
-            "parts_json": m.parts_json or [],
-            "repair_action": m.repair_action,
-            "token_usage": (m.token_usage_json or None)
-            or (run_usage_map.get(m.run_uid) if m.role == "assistant" and m.run_uid else None),
-            "feedback": m.feedback_json or None,
-            "create_time": m.create_time.strftime("%Y-%m-%d %H:%M:%S") if m.create_time else None,
-        }
-        for m in msgs
-    ]
+    data["messages"] = [_serialize_session_message(m, run_usage_map) for m in msgs]
+    data["has_more_messages"] = has_more_messages
+    data["earliest_message_seq"] = earliest_message_seq
+    data["total_messages"] = total_messages
     data["artifacts"] = [
         {
             "artifact_uid": a.artifact_uid,
@@ -321,12 +354,65 @@ async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str) -
             "state": i.state,
             "title": i.title,
             "prompt_text": i.prompt_text,
+            "request_payload": i.request_payload_json or {},
         }
         for i in interrupts
     ]
     data["plans"] = plans_by_run
     data["tool_invocations"] = tools_by_run
+    data["context_summary"] = item.context_summary
+    data["compaction"] = (item.metadata_json or {}).get("compaction")
     return data
+
+
+async def list_session_messages(
+    db: AsyncSession,
+    user_id: int,
+    session_uid: str,
+    *,
+    before_seq: int | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """按 seq 游标分页向上加载更早公开会话消息，返回按 seq 升序排列的列表与下一页游标。"""
+    item = (
+        await db.execute(
+            select(AgentSession).where(
+                AgentSession.session_uid == session_uid,
+                AgentSession.user_id == user_id,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
+
+    safe_limit = max(1, min(int(limit), 200))
+    stmt = select(SessionMessage).where(
+        SessionMessage.session_uid == session_uid,
+        SessionMessage.visibility == MessageVisibility.PUBLIC,
+        SessionMessage.is_deleted == 0,
+    )
+    if before_seq is not None:
+        stmt = stmt.where(SessionMessage.seq < before_seq)
+    fetched = (await db.execute(stmt.order_by(SessionMessage.seq.desc()).limit(safe_limit + 1))).scalars().all()
+    has_more = len(fetched) > safe_limit
+    page_rows = list(reversed(fetched[:safe_limit]))
+
+    run_uids = {m.run_uid for m in page_rows if m.role == "assistant" and m.run_uid and not m.token_usage_json}
+    run_usage_map: dict[str, dict] = {}
+    if run_uids:
+        run_rows = (
+            await db.execute(select(AgentRun).where(AgentRun.run_uid.in_(run_uids), AgentRun.is_deleted == 0))
+        ).scalars().all()
+        for r in run_rows:
+            if r.usage_json:
+                run_usage_map[r.run_uid] = r.usage_json
+
+    return {
+        "items": [_serialize_session_message(m, run_usage_map) for m in page_rows],
+        "has_more": has_more,
+        "next_before_seq": page_rows[0].seq if (has_more and page_rows) else None,
+    }
 
 
 async def update_message_feedback(
@@ -381,3 +467,55 @@ async def update_message_feedback(
         "message_uid": msg.message_uid,
         "feedback": msg.feedback_json,
     }
+
+
+async def compact_session(
+    db: AsyncSession,
+    user_id: int,
+    session_uid: str,
+    *,
+    keep_recent_turns: int = 2,
+) -> dict:
+    """校验归属权并手动触发长会话上下文压缩。"""
+    session_row = (
+        await db.execute(
+            select(AgentSession).where(
+                AgentSession.session_uid == session_uid,
+                AgentSession.user_id == user_id,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if not session_row:
+        raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
+
+    snapshot: dict | None = None
+    try:
+        snapshot = await build_agent_config_snapshot(db, session_row.default_agent_uid)
+    except Exception:
+        snapshot = None
+
+    return await compact_session_context(
+        db,
+        session_uid=session_uid,
+        snapshot=snapshot,
+        keep_recent_turns=keep_recent_turns,
+        force=True,
+        exclude_latest_user=False,
+    )
+
+
+async def clear_compaction(db: AsyncSession, user_id: int, session_uid: str) -> None:
+    """校验归属权并清除会话压缩摘要与锚点，恢复全文上下文。"""
+    session_row = (
+        await db.execute(
+            select(AgentSession).where(
+                AgentSession.session_uid == session_uid,
+                AgentSession.user_id == user_id,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).scalars().first()
+    if not session_row:
+        raise CustomException(status_code=404, detail="会话不存在", custom_code=10002)
+    await clear_session_compaction(db, session_uid)

@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : agents.py
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.response import api_response
@@ -22,13 +22,16 @@ from app.services.agents import agent_service
 router = APIRouter(prefix="/agents", tags=["Agent 管理"])
 
 
-@router.get("", summary="查询 Agent 列表")
+@router.get("", summary="分页查询 Agent 列表")
 async def get_agents(
+    q: str | None = Query(default=None, description="按名称、编码或简介搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回全部未删除的 Agent 配置列表。"""
-    return api_response(data=await agent_service.list_agents(db))
+    """分页返回未删除的 Agent 配置列表（不含 system_prompt 大字段）。"""
+    return api_response(data=await agent_service.list_agents(db, q=q, page=page, page_size=page_size))
 
 
 @router.post("", summary="创建 Agent")

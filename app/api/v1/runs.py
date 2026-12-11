@@ -19,15 +19,28 @@ from app.services.runs import run_service
 router = APIRouter(tags=["运行与产物"])
 
 
-@router.get("/runs", summary="查询历史运行列表")
+@router.get("/runs", summary="分页查询历史运行列表")
 async def list_runs(
     state: str | None = Query(default=None, description="按运行状态筛选"),
-    limit: int = Query(default=50, ge=1, le=200, description="返回数量上限"),
+    session_uid: str | None = Query(default=None, description="按所属会话 UID 筛选"),
+    q: str | None = Query(default=None, description="按 Run UID、Agent 名称或摘要搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """查询当前用户的顶层运行实例列表。"""
-    return api_response(data=await run_service.list_runs(db, admin.id, state=state, limit=limit))
+    """分页查询当前用户的顶层运行实例列表。"""
+    return api_response(
+        data=await run_service.list_runs(
+            db,
+            admin.id,
+            state=state,
+            session_uid=session_uid,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
+    )
 
 
 @router.get("/runs/{run_uid}/tree", summary="查询主/子 Run 树详情")

@@ -19,6 +19,7 @@ class AgentRun(CustomBaseModel):
     __table_args__ = (
         Index("uq_yp_agent_run_uid", "run_uid", unique=True),
         Index("idx_yp_agent_run_session", "session_uid", "create_time"),
+        Index("idx_yp_agent_run_session_kind", "session_uid", "run_kind", "is_deleted", "id"),
         Index("idx_yp_agent_run_root", "root_run_uid", "depth", "create_time"),
         Index("idx_yp_agent_run_parent", "parent_run_uid"),
         Index("idx_yp_agent_run_idempotency", "session_uid", "idempotency_key"),

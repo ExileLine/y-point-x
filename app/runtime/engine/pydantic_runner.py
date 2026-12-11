@@ -57,6 +57,7 @@ from app.runtime.harness.external_toolsets import (
     resolve_tool_source,
 )
 from app.runtime.harness.planning_toolset import create_plan_tasks, update_plan_task
+from app.runtime.recovery.context_compactor import compact_session_context
 from app.runtime.recovery.history_repair import repair_session_history
 from app.services.agents.agent_service import build_agent_config_snapshot
 
@@ -603,6 +604,7 @@ async def _execute_demo_pipeline(
     history_messages: list[SessionMessage] | None = None,
     usage_sink: dict[str, Any] | None = None,
     attachments: list[Attachment] | None = None,
+    context_summary: str | None = None,
 ) -> tuple[str, list[str], bool]:
     """本地演示模式执行链路：真实走完任务拆解、思考流、工具调用、子 Agent 递归协同、审批中断与失败恢复。"""
     turn_t0 = time.perf_counter()
@@ -1048,7 +1050,7 @@ async def _execute_demo_pipeline(
         attachments,
         supports_vision=bool(model_cfg.get("supports_vision", True)),
     )
-    demo_instructions = compose_system_instructions(snapshot, is_subagent=is_subagent)
+    demo_instructions = compose_system_instructions(snapshot, is_subagent=is_subagent, context_summary=context_summary)
     demo_breakdown = _build_context_breakdown(
         snapshot=snapshot,
         instructions=demo_instructions,
@@ -1267,8 +1269,10 @@ async def _execute_real_pydantic_ai(
     subagent_semaphore: asyncio.Semaphore | None = None,
     usage_sink: dict[str, Any] | None = None,
     attachments: list[Attachment] | None = None,
+    resume_entries: list[dict[str, Any]] | None = None,
+    context_summary: str | None = None,
 ) -> tuple[str, list[str], bool]:
-    """使用真实 PydanticAI Agent 执行流式推理、思考、任务拆解工具与子 Agent 委派。"""
+    """使用真实 PydanticAI Agent 执行流式推理、思考、任务拆解工具、子 Agent 委派与高风险工具人工审批暂停/恢复。"""
     turn_t0 = time.perf_counter()
     first_token_t: float | None = None
     captured_usage: dict[str, int] = {
@@ -1279,10 +1283,11 @@ async def _execute_real_pydantic_ai(
         "tool_calls": 0,
     }
     subagent_invoked_count = 0
-    from pydantic_ai import Agent, AgentRunResultEvent
+    from pydantic_ai import Agent, AgentRunResultEvent, DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDenied
     from pydantic_ai.messages import (
         FunctionToolCallEvent,
         FunctionToolResultEvent,
+        ModelMessagesTypeAdapter,
         PartDeltaEvent,
         PartStartEvent,
         TextPart,
@@ -1299,7 +1304,7 @@ async def _execute_real_pydantic_ai(
     if not api_key and not allow_keyless:
         raise ValueError("所选模型供应商尚未配置 API Key，请在「模型管理」页面填写或切换本地演示模型。")
 
-    instructions = compose_system_instructions(snapshot, is_subagent=is_subagent)
+    instructions = compose_system_instructions(snapshot, is_subagent=is_subagent, context_summary=context_summary)
     agent_name = snapshot["agent"]["name"]
     current_agent_uid = snapshot["agent"]["agent_uid"]
     chain_uids = set(ancestor_agent_uids or set()) | {current_agent_uid}
@@ -1327,6 +1332,9 @@ async def _execute_real_pydantic_ai(
     external_toolset_entries, tool_source_map, ext_warnings = await assemble_runtime_external_toolsets(snapshot)
     for warn in ext_warnings:
         logger.warning(f"外部工具装配告警: root_run_uid={root_run_uid}, msg={warn}")
+    enable_deferred_approval = (not is_subagent) and (
+        bool(resume_entries) or any(bool(e.get("has_approval_tools")) for e in external_toolset_entries)
+    )
     on_demand_skills_map = {
         str(s["code"]): s
         for s in (snapshot.get("skills") or [])
@@ -1352,10 +1360,12 @@ async def _execute_real_pydantic_ai(
             reasoning_started = False
 
     def _build_agent(model_obj: Any, active_toolsets: list[Any]) -> Any:
+        agent_kwargs: dict[str, Any] = {"model": model_obj, "instructions": instructions}
         if active_toolsets:
-            ag = Agent(model=model_obj, instructions=instructions, toolsets=active_toolsets)
-        else:
-            ag = Agent(model=model_obj, instructions=instructions)
+            agent_kwargs["toolsets"] = active_toolsets
+        if enable_deferred_approval:
+            agent_kwargs["output_type"] = [str, DeferredToolRequests]
+        ag = Agent(**agent_kwargs)
 
         if on_demand_skills_map:
 
@@ -1600,6 +1610,62 @@ async def _execute_real_pydantic_ai(
         supports_vision=bool(model_cfg.get("supports_vision", False)),
     )
     current_prompt: Any = multimodal_prompt
+    deferred_results_obj: Any = None
+    resumed_tool_call_ids: set[str] = set()
+    denied_tool_call_ids: set[str] = set()
+
+    if resume_entries and not is_subagent:
+        async with AsyncSessionLocal() as db:
+            run_obj = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
+            deferred_raw = (run_obj.input_payload_json or {}).get("deferred_messages_json") if run_obj else None
+            resolved_ints = (
+                await db.execute(
+                    select(RunInterrupt)
+                    .where(
+                        RunInterrupt.root_run_uid == root_run_uid,
+                        RunInterrupt.state != InterruptState.PENDING,
+                        RunInterrupt.is_deleted == 0,
+                    )
+                    .order_by(RunInterrupt.id.asc())
+                )
+            ).scalars().all()
+
+        if deferred_raw:
+            pydantic_history = list(ModelMessagesTypeAdapter.validate_python(deferred_raw))
+            current_prompt = None
+            approvals_map: dict[str, Any] = {}
+            for intr in resolved_ints:
+                tc_id = intr.tool_call_id
+                if not tc_id:
+                    continue
+                resumed_tool_call_ids.add(tc_id)
+                res_payload = intr.resolution_payload_json or {}
+                if intr.state == InterruptState.APPROVED or res_payload.get("approved") is True:
+                    approvals_map[tc_id] = ToolApproved()
+                else:
+                    denied_tool_call_ids.add(tc_id)
+                    reason = str(res_payload.get("reason") or "").strip()
+                    approvals_map[tc_id] = ToolDenied(
+                        message=reason or "用户拒绝执行该高风险工具调用，请勿再次尝试并向用户说明未执行原因。"
+                    )
+            for entry in resume_entries:
+                tc_id = str(entry.get("toolCallId") or "").strip()
+                if not tc_id or tc_id in approvals_map:
+                    continue
+                resumed_tool_call_ids.add(tc_id)
+                p_obj = entry.get("payload") or {}
+                if p_obj.get("approved") is True and entry.get("status") != "cancelled":
+                    approvals_map[tc_id] = ToolApproved()
+                else:
+                    denied_tool_call_ids.add(tc_id)
+                    reason = str(p_obj.get("reason") or "").strip()
+                    approvals_map[tc_id] = ToolDenied(
+                        message=reason or "用户拒绝执行该高风险工具调用，请勿再次尝试并向用户说明未执行原因。"
+                    )
+            deferred_results_obj = DeferredToolResults(approvals=approvals_map)
+
+    pending_deferred_req: Any = None
+    deferred_all_messages: list[Any] = []
 
     for attempt in range(max_stream_attempts):
         model = build_pydantic_ai_model(
@@ -1620,10 +1686,13 @@ async def _execute_real_pydantic_ai(
                 agent = _build_agent(model, active_toolsets)
                 if active_toolsets and hasattr(agent, "__aenter__"):
                     await stack.enter_async_context(agent)
+                stream_kwargs: dict[str, Any] = {"message_history": pydantic_history or None}
+                if deferred_results_obj is not None:
+                    stream_kwargs["deferred_tool_results"] = deferred_results_obj
                 events = await stack.enter_async_context(
                     agent.run_stream_events(
                         current_prompt,
-                        message_history=pydantic_history or None,
+                        **stream_kwargs,
                     )
                 )
                 async for event in events:
@@ -1717,25 +1786,26 @@ async def _execute_real_pydantic_ai(
                         tc_name = event.part.tool_name
                         tc_args = event.part.args_as_json_str()
                         tool_starts[tc_id] = (tc_name, tc_args or "", time.perf_counter(), shanghai_now(naive=True))
-                        await run_event_bus.publish(
-                            session_uid=session_uid,
-                            root_run_uid=root_run_uid,
-                            run_uid=run_uid,
-                            payload=ag_ui_mapper.tool_call_start(tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id),
-                        )
-                        if tc_args:
+                        if tc_id not in resumed_tool_call_ids:
                             await run_event_bus.publish(
                                 session_uid=session_uid,
                                 root_run_uid=root_run_uid,
                                 run_uid=run_uid,
-                                payload=ag_ui_mapper.tool_call_args(tc_id, tc_args, subagent_run_id=subagent_run_id),
+                                payload=ag_ui_mapper.tool_call_start(tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id),
                             )
-                        await run_event_bus.publish(
-                            session_uid=session_uid,
-                            root_run_uid=root_run_uid,
-                            run_uid=run_uid,
-                            payload=ag_ui_mapper.tool_call_end(tc_id, subagent_run_id=subagent_run_id),
-                        )
+                            if tc_args:
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.tool_call_args(tc_id, tc_args, subagent_run_id=subagent_run_id),
+                                )
+                            await run_event_bus.publish(
+                                session_uid=session_uid,
+                                root_run_uid=root_run_uid,
+                                run_uid=run_uid,
+                                payload=ag_ui_mapper.tool_call_end(tc_id, subagent_run_id=subagent_run_id),
+                            )
                     elif isinstance(event, FunctionToolResultEvent):
                         tc_id = event.part.tool_call_id
                         raw_content = event.part.content
@@ -1753,26 +1823,44 @@ async def _execute_real_pydantic_ai(
                                 parsed_args = {"raw": raw_args_str[:500]}
                         duration_ms = int((time.perf_counter() - t0) * 1000)
                         completed_tool_records.append({"tool_name": tc_name, "result_preview": res_str[:240]})
+                        final_inv_state = ToolInvocationState.REJECTED if tc_id in denied_tool_call_ids else ToolInvocationState.COMPLETED
                         async with AsyncSessionLocal() as db:
-                            db.add(
-                                RunToolInvocation(
-                                    invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
-                                    tool_call_id=tc_id,
-                                    session_uid=session_uid,
-                                    root_run_uid=root_run_uid,
-                                    run_uid=run_uid,
-                                    message_uid=assistant_msg_uid,
-                                    tool_name=tc_name,
-                                    tool_source=resolve_tool_source(tc_name, tool_source_map),
-                                    state=ToolInvocationState.COMPLETED,
-                                    requires_approval=False,
-                                    arguments_json=parsed_args,
-                                    result_preview=res_str[:500],
-                                    duration_ms=duration_ms,
-                                    started_at=started_at,
-                                    finished_at=shanghai_now(naive=True),
+                            existing_inv = (
+                                await db.execute(
+                                    select(RunToolInvocation).where(
+                                        RunToolInvocation.run_uid == run_uid,
+                                        RunToolInvocation.tool_call_id == tc_id,
+                                        RunToolInvocation.is_deleted == 0,
+                                    )
                                 )
-                            )
+                            ).scalars().first()
+                            if existing_inv:
+                                existing_inv.state = final_inv_state
+                                existing_inv.result_preview = res_str[:500]
+                                existing_inv.duration_ms = duration_ms
+                                existing_inv.finished_at = shanghai_now(naive=True)
+                                if tc_id in denied_tool_call_ids:
+                                    existing_inv.error_message = res_str[:500]
+                            else:
+                                db.add(
+                                    RunToolInvocation(
+                                        invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
+                                        tool_call_id=tc_id,
+                                        session_uid=session_uid,
+                                        root_run_uid=root_run_uid,
+                                        run_uid=run_uid,
+                                        message_uid=assistant_msg_uid,
+                                        tool_name=tc_name,
+                                        tool_source=resolve_tool_source(tc_name, tool_source_map),
+                                        state=final_inv_state,
+                                        requires_approval=tc_id in resumed_tool_call_ids,
+                                        arguments_json=parsed_args,
+                                        result_preview=res_str[:500],
+                                        duration_ms=duration_ms,
+                                        started_at=started_at,
+                                        finished_at=shanghai_now(naive=True),
+                                    )
+                                )
                             await db.commit()
                         await run_event_bus.publish(
                             session_uid=session_uid,
@@ -1786,7 +1874,11 @@ async def _execute_real_pydantic_ai(
                             ),
                         )
                     elif isinstance(event, AgentRunResultEvent):
-                        result_output = str(event.result.output or "")
+                        if isinstance(event.result.output, DeferredToolRequests) and event.result.output.approvals:
+                            pending_deferred_req = event.result.output
+                            deferred_all_messages = list(event.result.all_messages())
+                        else:
+                            result_output = str(event.result.output or "")
                         raw_usage = getattr(event.result, "usage", None)
                         if callable(raw_usage) and not hasattr(raw_usage, "input_tokens"):
                             raw_usage = raw_usage()
@@ -1863,6 +1955,102 @@ async def _execute_real_pydantic_ai(
             raise
         finally:
             await close_pydantic_ai_model(model)
+
+    # 命中高风险工具延迟审批：持久化消息快照、RunInterrupt 与 WAITING_APPROVAL 审计记录后暂停等待 resume
+    if pending_deferred_req is not None and pending_deferred_req.approvals:
+        await _close_open_reasoning()
+        serialized_msgs = ModelMessagesTypeAdapter.dump_python(deferred_all_messages, mode="json")
+        interrupt_items_for_ui: list[dict[str, Any]] = []
+        now_dt = shanghai_now(naive=True)
+
+        async with AsyncSessionLocal() as db:
+            run_obj = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
+            if run_obj:
+                new_payload = dict(run_obj.input_payload_json or {})
+                new_payload["deferred_messages_json"] = serialized_msgs
+                run_obj.input_payload_json = new_payload
+
+            for call in pending_deferred_req.approvals:
+                tc_id = str(call.tool_call_id)
+                tc_name = str(call.tool_name)
+                t_source = resolve_tool_source(tc_name, tool_source_map)
+                args_dict: dict[str, Any] = {}
+                try:
+                    raw_args = call.args_as_dict() if hasattr(call, "args_as_dict") else {}
+                    if isinstance(raw_args, dict):
+                        args_dict = raw_args
+                except Exception:
+                    args_dict = {}
+
+                interrupt_uid = f"int_{shortuuid.uuid()[:12]}"
+                title = f"高风险工具调用审批：{tc_name}"
+                prompt_text = f"Agent 请求调用高风险工具「{tc_name}」，请核对下方参数后决定是否批准执行。"
+                req_payload = {
+                    "tool_name": tc_name,
+                    "tool_source": t_source,
+                    "arguments": args_dict,
+                }
+                db.add(
+                    RunInterrupt(
+                        interrupt_uid=interrupt_uid,
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        tool_call_id=tc_id,
+                        kind=InterruptKind.TOOL_APPROVAL,
+                        state=InterruptState.PENDING,
+                        title=title,
+                        prompt_text=prompt_text,
+                        request_payload_json=req_payload,
+                        response_schema_json={"type": "object", "properties": {"approved": {"type": "boolean"}, "reason": {"type": "string"}}},
+                    )
+                )
+                db.add(
+                    RunToolInvocation(
+                        invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
+                        tool_call_id=tc_id,
+                        session_uid=session_uid,
+                        root_run_uid=root_run_uid,
+                        run_uid=run_uid,
+                        message_uid=assistant_msg_uid,
+                        tool_name=tc_name,
+                        tool_source=t_source,
+                        state=ToolInvocationState.WAITING_APPROVAL,
+                        requires_approval=True,
+                        arguments_json=args_dict,
+                        started_at=now_dt,
+                    )
+                )
+                interrupt_items_for_ui.append(
+                    {
+                        "interrupt_uid": interrupt_uid,
+                        "run_uid": run_uid,
+                        "tool_call_id": tc_id,
+                        "kind": InterruptKind.TOOL_APPROVAL,
+                        "state": InterruptState.PENDING,
+                        "title": title,
+                        "prompt_text": prompt_text,
+                        "request_payload": req_payload,
+                    }
+                )
+            await db.commit()
+
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.state_delta([{"op": "replace", "path": "/interrupts", "value": interrupt_items_for_ui}]),
+        )
+        return "等待人工审批后继续执行", artifact_uids, True
+
+    if resume_entries and not is_subagent:
+        async with AsyncSessionLocal() as db:
+            run_obj = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
+            if run_obj and run_obj.input_payload_json and "deferred_messages_json" in run_obj.input_payload_json:
+                cleaned_payload = dict(run_obj.input_payload_json)
+                cleaned_payload.pop("deferred_messages_json", None)
+                run_obj.input_payload_json = cleaned_payload
+                await db.commit()
 
     if not text_started and result_output:
         text_started = True
@@ -2030,6 +2218,29 @@ async def execute_root_run(
 
         history = await repair_session_history(db, session_uid)
 
+        # 长会话自动上下文压缩（仅非 resume 轮次检查，失败绝不阻塞主流程）
+        if not resume_entries:
+            try:
+                await compact_session_context(
+                    db,
+                    session_uid=session_uid,
+                    snapshot=snapshot,
+                    history_messages=history,
+                    force=False,
+                    exclude_latest_user=True,
+                )
+            except Exception as exc:
+                logger.warning(f"自动上下文压缩异常已忽略: session_uid={session_uid}, err={type(exc).__name__}: {exc}")
+
+        sess_for_ctx = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+        active_context_summary = sess_for_ctx.context_summary if sess_for_ctx else None
+        compacted_up_to_seq = int(((sess_for_ctx.metadata_json or {}).get("compaction") or {}).get("compacted_up_to_seq") or 0) if sess_for_ctx else 0
+        if compacted_up_to_seq > 0 and history:
+            latest_seq = history[-1].seq
+            effective_history = [m for m in history if m.seq > compacted_up_to_seq or m.seq == latest_seq]
+        else:
+            effective_history = history
+
     if not resume_entries:
         await run_event_bus.publish(
             session_uid=session_uid,
@@ -2065,9 +2276,10 @@ async def execute_root_run(
                 depth=0,
                 is_subagent=False,
                 resume_entries=resume_entries,
-                history_messages=history,
+                history_messages=effective_history,
                 usage_sink=root_usage,
                 attachments=turn_attachments,
+                context_summary=active_context_summary,
             )
         else:
             summary, _, waiting_resume = await _execute_real_pydantic_ai(
@@ -2079,9 +2291,11 @@ async def execute_root_run(
                 thinking_mode=thinking_mode,
                 depth=0,
                 is_subagent=False,
-                history_messages=history,
+                history_messages=effective_history,
                 usage_sink=root_usage,
                 attachments=turn_attachments,
+                resume_entries=resume_entries,
+                context_summary=active_context_summary,
             )
 
         if waiting_resume:

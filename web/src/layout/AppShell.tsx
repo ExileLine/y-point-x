@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  KeyRound,
   LogOut,
   MessageSquare,
   Moon,
@@ -28,6 +29,7 @@ const NAV_ITEMS = [
   { to: "/skills", label: "技能 Skills", icon: Sparkles },
   { to: "/knowledge-bases", label: "知识库", icon: BookOpen },
   { to: "/runs", label: "运行记录", icon: Activity },
+  { to: "/api-keys", label: "API Keys", icon: KeyRound },
 ];
 
 const SIDEBAR_STORAGE_KEY = "yp.sidebar.collapsed";

@@ -2,13 +2,16 @@
 # @Author  : yangyuexiong
 # @File    : tool_service.py
 
+from typing import Any
+
 import shortuuid
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import McpHealthState
 from app.core.security import encrypt_secret, mask_secret
+from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.base import shanghai_now
 from app.models.tools.mcp_server import McpServer
 from app.models.tools.tool_definition import ToolDefinition
@@ -64,10 +67,28 @@ def _serialize_mcp(item: McpServer) -> dict:
     }
 
 
-async def list_tools(db: AsyncSession) -> list[dict]:
-    """查询全部未删除工具定义。"""
-    rows = (await db.execute(select(ToolDefinition).where(ToolDefinition.is_deleted == 0).order_by(ToolDefinition.id.asc()))).scalars().all()
-    return [_serialize_tool(r) for r in rows]
+async def list_tools(
+    db: AsyncSession,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询未删除工具定义。"""
+    stmt = select(ToolDefinition).where(ToolDefinition.is_deleted == 0)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                ToolDefinition.name.ilike(pat),
+                ToolDefinition.code.ilike(pat),
+                ToolDefinition.description.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(ToolDefinition.id.asc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_tool(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
 async def create_tool(db: AsyncSession, payload: ToolCreateIn, owner_id: int) -> dict:
@@ -125,10 +146,28 @@ async def delete_tool(db: AsyncSession, tool_uid: str) -> None:
     await db.commit()
 
 
-async def list_mcp_servers(db: AsyncSession) -> list[dict]:
-    """查询全部未删除 MCP Server。"""
-    rows = (await db.execute(select(McpServer).where(McpServer.is_deleted == 0).order_by(McpServer.id.asc()))).scalars().all()
-    return [_serialize_mcp(r) for r in rows]
+async def list_mcp_servers(
+    db: AsyncSession,
+    *,
+    q: str | None = None,
+    page: int = DEFAULT_PAGE,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """分页查询未删除 MCP Server。"""
+    stmt = select(McpServer).where(McpServer.is_deleted == 0)
+    keyword = (q or "").strip()
+    if keyword:
+        pat = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                McpServer.name.ilike(pat),
+                McpServer.code.ilike(pat),
+                McpServer.description.ilike(pat),
+            )
+        )
+    stmt = stmt.order_by(McpServer.id.asc())
+    rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
+    return build_page_result([_serialize_mcp(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
 
 async def create_mcp_server(db: AsyncSession, payload: McpServerCreateIn, owner_id: int) -> dict:

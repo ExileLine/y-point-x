@@ -189,18 +189,19 @@ export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknow
   }
 
   if (type === "TOOL_CALL_START") {
+    const tcId = String(event.toolCallId || "");
     const tc: LiveToolCall = {
-      toolCallId: String(event.toolCallId || ""),
+      toolCallId: tcId,
       toolCallName: String(event.toolCallName || "tool"),
       argsText: "",
       state: "running",
     };
     if (subagentRunId) {
       const target = next.subagents.find((s) => s.subagentRunId === subagentRunId);
-      if (target) {
+      if (target && !target.toolCalls.some((item) => item.toolCallId === tcId)) {
         target.toolCalls.push(tc);
       }
-    } else {
+    } else if (!next.toolCalls.some((item) => item.toolCallId === tcId)) {
       next.toolCalls.push(tc);
     }
     return next;

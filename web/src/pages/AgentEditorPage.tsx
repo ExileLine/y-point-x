@@ -16,7 +16,7 @@ import { ArrowLeft, Save } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
-import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem } from "../api";
+import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem, type PaginatedResult } from "../api";
 
 interface SimpleResource {
   uid: string;
@@ -50,12 +50,20 @@ export default function AgentEditorPage() {
     try {
       const [detail, agList, mdlList, tolList, mcpList, sklList, kbList] = await Promise.all([
         request<AgentItem>(`/api/v1/agents/${agentUid}`),
-        request<AgentItem[]>("/api/v1/agents"),
-        request<ModelConfigItem[]>("/api/v1/llm/models"),
-        request<Array<{ tool_uid: string; name: string; code: string; description: string }>>("/api/v1/tools"),
-        request<Array<{ mcp_uid: string; name: string; code: string; description: string | null }>>("/api/v1/mcp-servers"),
-        request<Array<{ skill_uid: string; name: string; code: string; description: string }>>("/api/v1/skills"),
-        request<Array<{ kb_uid: string; name: string; code: string; description: string }>>("/api/v1/knowledge-bases"),
+        request<PaginatedResult<AgentItem>>("/api/v1/agents?page=1&page_size=100").then((r) => r.items),
+        request<PaginatedResult<ModelConfigItem>>("/api/v1/llm/models?page=1&page_size=100").then((r) => r.items),
+        request<PaginatedResult<{ tool_uid: string; name: string; code: string; description: string }>>(
+          "/api/v1/tools?page=1&page_size=100",
+        ).then((r) => r.items),
+        request<PaginatedResult<{ mcp_uid: string; name: string; code: string; description: string | null }>>(
+          "/api/v1/mcp-servers?page=1&page_size=100",
+        ).then((r) => r.items),
+        request<PaginatedResult<{ skill_uid: string; name: string; code: string; description: string }>>(
+          "/api/v1/skills?page=1&page_size=100",
+        ).then((r) => r.items),
+        request<PaginatedResult<{ kb_uid: string; name: string; code: string; description: string }>>(
+          "/api/v1/knowledge-bases?page=1&page_size=100",
+        ).then((r) => r.items),
       ]);
       setAgent(detail);
       setAvailableSubagents(agList.filter((a) => !a.is_default && a.is_enabled && a.agent_uid !== agentUid));

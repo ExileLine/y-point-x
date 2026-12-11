@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : auth.py
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
@@ -64,13 +64,16 @@ async def get_me(admin: Admin = Depends(check_admin_existence)):
     )
 
 
-@router.get("/api-keys", summary="查询程序调用 API Key 列表")
+@router.get("/api-keys", summary="分页查询程序调用 API Key 列表")
 async def get_api_keys(
+    q: str | None = Query(default=None, description="按密钥名称或前缀搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     admin: Admin = Depends(require_admin_session),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """仅限人工会话查看当前名下全部程序调用 API Key（仅展示脱敏前缀）。"""
-    return api_response(data=await list_api_keys(db, admin.id))
+    """仅限人工会话分页查看当前名下程序调用 API Key（仅展示脱敏前缀）。"""
+    return api_response(data=await list_api_keys(db, admin.id, q=q, page=page, page_size=page_size))
 
 
 @router.post("/api-keys", summary="创建程序调用 API Key")

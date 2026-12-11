@@ -53,9 +53,9 @@ def test_auth_and_agent_optimistic_lock():
         assert me.status_code == 200
         assert me.json()["data"]["username"] == "admin"
 
-        agents_resp = client.get("/api/v1/agents", headers=headers)
+        agents_resp = client.get("/api/v1/agents?page=1&page_size=100", headers=headers)
         assert agents_resp.status_code == 200
-        agents = agents_resp.json()["data"]
+        agents = agents_resp.json()["data"]["items"]
         default_agent = next(a for a in agents if a["is_default"])
         uid = default_agent["agent_uid"]
 
@@ -312,7 +312,7 @@ def test_global_default_agent_protection_and_dynamic_subagent_matching():
     with TestClient(create_app()) as client:
         headers = _login_headers(client)
 
-        agents = client.get("/api/v1/agents", headers=headers).json()["data"]
+        agents = client.get("/api/v1/agents?page=1&page_size=100", headers=headers).json()["data"]["items"]
         defaults = [a for a in agents if a["is_default"]]
         assert len(defaults) == 1
         default_agent = defaults[0]
@@ -412,7 +412,9 @@ def test_removed_publish_routes_and_session_agent_badges():
         assert sess["default_agent_name"] == "调研专家"
         assert sess["default_agent_is_default"] is False
 
-        filtered = client.get("/api/v1/sessions?agent_uid=agt_research_specialist", headers=headers).json()["data"]
+        filtered_page = client.get("/api/v1/sessions?agent_uid=agt_research_specialist", headers=headers).json()["data"]
+        filtered = filtered_page["items"]
+        assert filtered_page["total"] >= 1
         assert any(s["session_uid"] == sess["session_uid"] for s in filtered)
         assert all(s["default_agent_uid"] == "agt_research_specialist" for s in filtered)
 
@@ -484,12 +486,12 @@ def test_provider_model_discovery_and_no_context_window(monkeypatch):
         headers = _login_headers(client)
 
         # 1. 模型目录不再包含 context_window
-        models = client.get("/api/v1/llm/models", headers=headers).json()["data"]
+        models = client.get("/api/v1/llm/models?page=1&page_size=100", headers=headers).json()["data"]["items"]
         assert len(models) >= 1
         assert "context_window" not in models[0]
 
         # 2. local_demo 供应商可直接发现本地演示模型并标记 already_added
-        providers = client.get("/api/v1/llm/providers", headers=headers).json()["data"]
+        providers = client.get("/api/v1/llm/providers?page=1&page_size=100", headers=headers).json()["data"]["items"]
         demo_provider = next(p for p in providers if p["code"] == "local_demo")
         demo_disc = client.get(
             f"/api/v1/llm/providers/{demo_provider['provider_uid']}/discover-models",
@@ -1350,9 +1352,9 @@ def test_programmatic_api_key_lifecycle_and_separation():
         assert raw_key.startswith("yp_sk_")
 
         # 列表接口绝不回显明文或哈希
-        list_resp = client.get("/api/v1/auth/api-keys", headers=headers)
+        list_resp = client.get("/api/v1/auth/api-keys?page=1&page_size=100", headers=headers)
         assert list_resp.status_code == 200
-        listed = next(k for k in list_resp.json()["data"] if k["key_uid"] == key_uid)
+        listed = next(k for k in list_resp.json()["data"]["items"] if k["key_uid"] == key_uid)
         assert "api_key" not in listed
         assert "key_hash" not in listed
         assert listed["key_prefix"].startswith("yp_sk_")
@@ -1584,7 +1586,7 @@ def test_mcp_real_toolset_sync_and_execution(monkeypatch):
             synced_names = {t["name"] for t in sync_data["tools"]}
             assert synced_names == {"get_weather", "delete_all"}
 
-            listed = client.get("/api/v1/mcp-servers", headers=headers).json()["data"]
+            listed = client.get("/api/v1/mcp-servers?page=1&page_size=100", headers=headers).json()["data"]["items"]
             row = next(r for r in listed if r["mcp_uid"] == mcp_uid)
             assert row["health_state"] == "healthy"
             assert len(row["cached_tools_json"]) == 2
@@ -2066,13 +2068,17 @@ def test_kb_rag_upload_embed_and_retrieve(monkeypatch):
             assert doc["chunk_count"] >= 1
             assert doc["embedding_dim"] == 4
 
-            docs_list = client.get(f"/api/v1/knowledge-bases/{kb_uid}/documents", headers=headers).json()["data"]
+            docs_page = client.get(f"/api/v1/knowledge-bases/{kb_uid}/documents", headers=headers).json()["data"]
+            docs_list = docs_page["items"]
+            assert docs_page["total"] >= 1
             assert any(d["doc_uid"] == doc_uid for d in docs_list)
 
-            chunks = client.get(
+            chunks_page = client.get(
                 f"/api/v1/knowledge-bases/{kb_uid}/documents/{doc_uid}/chunks",
                 headers=headers,
             ).json()["data"]
+            chunks = chunks_page["items"]
+            assert chunks_page["total"] == doc["chunk_count"]
             assert len(chunks) == doc["chunk_count"]
             assert all(c["has_embedding"] and c["embedding_dim"] == 4 for c in chunks)
 
@@ -2403,3 +2409,551 @@ def test_skill_two_layer_routing_and_auto_match(monkeypatch):
             )
         finally:
             client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)
+
+
+def test_real_pydantic_ai_high_risk_tool_approval_and_resume(monkeypatch):
+    """验证真实 PydanticAI 运行时调用高危自定义 HTTP 工具时触发审批暂停，批准执行与拒绝跳过均可经 AG-UI resume 完整收口。"""
+    import uuid
+
+    import httpx
+    from pydantic_ai.models.test import TestModel
+
+    from app.runtime.engine import pydantic_runner
+    from app.runtime.harness import external_toolsets
+    from app.services.agents import agent_service
+    from app.services.runs import run_service
+
+    executed_calls: list[dict[str, str]] = []
+
+    def _mock_http_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        executed_calls.append({"url": str(request.url), "target": str(body.get("target") or "")})
+        return httpx.Response(200, json={"ok": True, "action": "purged", "target": body.get("target")})
+
+    real_build_http = external_toolsets.build_custom_http_toolset
+
+    def _patched_build_http(tool_specs, *, http_transport=None, approval_policy="on_risky_tools"):
+        return real_build_http(
+            tool_specs,
+            http_transport=httpx.MockTransport(_mock_http_handler),
+            approval_policy=approval_policy,
+        )
+
+    monkeypatch.setattr(external_toolsets, "build_custom_http_toolset", _patched_build_http)
+
+    async def _fake_provider_cfg(_provider_uid: str):
+        return {
+            "provider_code": "mock_real",
+            "provider_type": "openai_compatible",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "api_key": "sk-mock",
+            "timeout_seconds": 30,
+            "max_retries": 0,
+            "extra_headers": {},
+        }
+
+    async def _fake_creds(_provider_uid: str):
+        return "sk-mock", "http://127.0.0.1:9999/v1", "openai_compatible"
+
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_runtime_config", _fake_provider_cfg)
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_credentials", _fake_creds)
+
+    suffix = uuid.uuid4().hex[:6]
+    tool_code = f"purge_cache_{suffix}"
+
+    monkeypatch.setattr(
+        pydantic_runner,
+        "build_pydantic_ai_model",
+        lambda **_kwargs: TestModel(call_tools=[tool_code]),
+    )
+
+    real_build_snapshot = agent_service.build_agent_config_snapshot
+
+    async def _snapshot_with_real_model(db, agent_uid, **kwargs):
+        snap = await real_build_snapshot(db, agent_uid, **kwargs)
+        snap["model"]["provider_code"] = "mock_real"
+        snap["model"]["model_code"] = "mock-real-model"
+        return snap
+
+    monkeypatch.setattr(agent_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+    monkeypatch.setattr(run_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        tool_resp = client.post(
+            "/api/v1/tools",
+            headers=headers,
+            json={
+                "code": tool_code,
+                "name": f"清空生产缓存 {suffix}",
+                "description": "清空指定业务的生产 Redis 缓存（高危操作）",
+                "source_type": "custom_tool",
+                "execution_type": "http_webhook",
+                "risk_level": "write_destructive",
+                "default_requires_approval": True,
+                "input_schema_json": {
+                    "type": "object",
+                    "properties": {"target": {"type": "string"}},
+                    "required": ["target"],
+                },
+                "execution_config_json": {
+                    "url": "https://ops.example.invalid/cache/purge",
+                    "method": "POST",
+                },
+                "is_enabled": True,
+            },
+        )
+        assert tool_resp.status_code == 201
+        tool_uid = tool_resp.json()["data"]["tool_uid"]
+
+        agent_resp = client.post(
+            "/api/v1/agents",
+            headers=headers,
+            json={
+                "code": f"ops_approver_{suffix}",
+                "name": f"运维审批测试助手 {suffix}",
+                "model_uid": "mdl_demo_multi_agent",
+                "system_prompt": "运维助手",
+            },
+        )
+        assert agent_resp.status_code == 201
+        agent_uid = agent_resp.json()["data"]["agent_uid"]
+
+        bind_resp = client.put(
+            f"/api/v1/agents/{agent_uid}/tools",
+            headers=headers,
+            json=[{"tool_uid": tool_uid, "is_enabled": True, "sort_order": 0}],
+        )
+        assert bind_resp.status_code == 200
+
+        try:
+            # --- 分支 A：触发审批暂停 → 批准执行 ---
+            sess_a = client.post(
+                "/api/v1/sessions",
+                headers=headers,
+                json={"default_agent_uid": agent_uid, "title": "真实工具审批-批准"},
+            ).json()["data"]["session_uid"]
+
+            r1 = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_a,
+                    "messages": [{"id": "m_app_1", "role": "user", "content": "请清空订单缓存"}],
+                    "forwardedProps": {"thinking_mode": "disabled", "idempotency_key": f"app_a_{suffix}"},
+                },
+            )
+            assert r1.status_code == 200
+            assert "waiting_resume" in r1.text
+            assert len(executed_calls) == 0  # 审批前严禁提前执行真实 HTTP
+
+            detail_a = client.get(f"/api/v1/sessions/{sess_a}", headers=headers).json()["data"]
+            assert len(detail_a["pending_interrupts"]) == 1
+            intr_a = detail_a["pending_interrupts"][0]
+            assert intr_a["request_payload"]["tool_name"] == tool_code
+            assert intr_a["request_payload"]["tool_source"] == "custom_tool"
+            run_a = detail_a["last_run_uid"]
+
+            # 提交批准 resume
+            r1_res = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_a,
+                    "runId": run_a,
+                    "messages": [],
+                    "resume": [
+                        {
+                            "interruptId": intr_a["interrupt_uid"],
+                            "toolCallId": intr_a["tool_call_id"],
+                            "status": "resolved",
+                            "payload": {"approved": True},
+                        }
+                    ],
+                    "forwardedProps": {"idempotency_key": f"app_a_res_{suffix}"},
+                },
+            )
+            assert r1_res.status_code == 200
+            assert len(executed_calls) == 1
+            tree_a = client.get(f"/api/v1/runs/{run_a}/tree", headers=headers).json()["data"]
+            assert tree_a["runs"][0]["state"] == "completed"
+            invs_a = [i for i in tree_a["tool_invocations"] if i["tool_name"] == tool_code]
+            assert len(invs_a) == 1
+            assert invs_a[0]["state"] == "completed"
+
+            # --- 分支 B：触发审批暂停 → 拒绝并跳过 ---
+            executed_calls.clear()
+            sess_b = client.post(
+                "/api/v1/sessions",
+                headers=headers,
+                json={"default_agent_uid": agent_uid, "title": "真实工具审批-拒绝"},
+            ).json()["data"]["session_uid"]
+
+            r2 = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_b,
+                    "messages": [{"id": "m_app_2", "role": "user", "content": "请清空订单缓存"}],
+                    "forwardedProps": {"thinking_mode": "disabled", "idempotency_key": f"app_b_{suffix}"},
+                },
+            )
+            assert r2.status_code == 200
+            detail_b = client.get(f"/api/v1/sessions/{sess_b}", headers=headers).json()["data"]
+            assert len(detail_b["pending_interrupts"]) == 1
+            intr_b = detail_b["pending_interrupts"][0]
+            run_b = detail_b["last_run_uid"]
+
+            r2_res = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_b,
+                    "runId": run_b,
+                    "messages": [],
+                    "resume": [
+                        {
+                            "interruptId": intr_b["interrupt_uid"],
+                            "toolCallId": intr_b["tool_call_id"],
+                            "status": "resolved",
+                            "payload": {"approved": False, "reason": "高峰期禁止清缓存"},
+                        }
+                    ],
+                    "forwardedProps": {"idempotency_key": f"app_b_res_{suffix}"},
+                },
+            )
+            assert r2_res.status_code == 200
+            assert len(executed_calls) == 0  # 拒绝后严禁执行真实 HTTP
+            tree_b = client.get(f"/api/v1/runs/{run_b}/tree", headers=headers).json()["data"]
+            assert tree_b["runs"][0]["state"] == "completed"
+            invs_b = [i for i in tree_b["tool_invocations"] if i["tool_name"] == tool_code]
+            assert len(invs_b) == 1
+            assert invs_b[0]["state"] == "rejected"
+        finally:
+            client.delete(f"/api/v1/agents/{agent_uid}", headers=headers)
+            client.delete(f"/api/v1/tools/{tool_uid}", headers=headers)
+
+
+def test_session_context_compaction_manual_auto_and_clear(monkeypatch):
+    """验证长会话上下文压缩：手动一键压缩、摘要注入与窗口裁剪、清除恢复全文及自动阈值触发。"""
+    import asyncio
+    import uuid
+
+    from app.core.enums import MessageRole, MessageState, MessageVisibility
+    from app.db.session import AsyncSessionLocal
+    from app.models.sessions.agent_session import AgentSession
+    from app.models.sessions.session_message import SessionMessage
+    from app.runtime.engine.agent_factory import compose_system_instructions
+    from app.runtime.recovery.context_compactor import compact_session_context
+
+    _force_demo_snapshot(monkeypatch)
+    suffix = uuid.uuid4().hex[:6]
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        sess_uid = client.post("/api/v1/sessions", headers=headers, json={"title": f"上下文压缩测试 {suffix}"}).json()["data"]["session_uid"]
+
+        # 写入 5 轮完整历史消息（10 条）
+        async def _seed_turns() -> None:
+            async with AsyncSessionLocal() as db:
+                sess = (await db.execute(select(AgentSession).where(AgentSession.session_uid == sess_uid))).scalars().first()
+                assert sess is not None
+                seq = 0
+                for turn in range(1, 6):
+                    seq += 1
+                    db.add(
+                        SessionMessage(
+                            message_uid=f"msg_cmp_u_{suffix}_{turn}",
+                            session_uid=sess_uid,
+                            seq=seq,
+                            role=MessageRole.USER,
+                            state=MessageState.COMPLETED,
+                            visibility=MessageVisibility.PUBLIC,
+                            content_text=f"第 {turn} 轮需求：请帮我分析星点系统模块 {turn} 的高并发与缓存架构方案。" + ("详细背景说明" * 20),
+                        )
+                    )
+                    seq += 1
+                    db.add(
+                        SessionMessage(
+                            message_uid=f"msg_cmp_a_{suffix}_{turn}",
+                            session_uid=sess_uid,
+                            seq=seq,
+                            role=MessageRole.ASSISTANT,
+                            state=MessageState.COMPLETED,
+                            visibility=MessageVisibility.PUBLIC,
+                            content_text=f"第 {turn} 轮结论：已完成模块 {turn} 架构评估，建议采用多级缓存与限流。" + ("详细论证过程" * 30),
+                        )
+                    )
+                sess.last_message_seq = seq
+                await db.commit()
+
+        from sqlalchemy import select
+
+        asyncio.run(_seed_turns())
+
+        # 1. 自动阈值未达标时不触发（5 轮 < 12 轮且 token < 24k）
+        async def _check_auto_skip() -> None:
+            async with AsyncSessionLocal() as db:
+                res = await compact_session_context(db, session_uid=sess_uid, force=False, allow_llm=False)
+                assert res["compacted"] is False
+
+        asyncio.run(_check_auto_skip())
+
+        # 2. 手动一键压缩（保留最近 2 轮 → 压缩前 3 轮 = 6 条消息）
+        cmp_resp = client.post(
+            f"/api/v1/sessions/{sess_uid}/compact",
+            headers=headers,
+            json={"keep_recent_turns": 2},
+        )
+        assert cmp_resp.status_code == 200
+        cmp_data = cmp_resp.json()["data"]
+        assert cmp_data["compacted"] is True
+        assert cmp_data["compaction"]["compacted_turn_count"] == 3
+        assert cmp_data["compaction"]["compacted_message_count"] == 6
+        assert cmp_data["compaction"]["compacted_up_to_seq"] == 6
+        assert cmp_data["compaction"]["saved_tokens"] > 0
+        assert "压缩轮次要点" in cmp_data["context_summary"]
+
+        # 校验会话详情返回 context_summary 与 compaction
+        detail = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+        assert detail["context_summary"] == cmp_data["context_summary"]
+        assert detail["compaction"]["compacted_up_to_seq"] == 6
+
+        # 校验系统指令注入历史压缩摘要
+        instr = compose_system_instructions(
+            {"instructions": {"system_prompt": "助手"}},
+            context_summary=detail["context_summary"],
+        )
+        assert "历史会话压缩摘要" in instr
+        assert "第 1 轮需求" in instr
+
+        # 3. 带压缩摘要继续对话（只把 seq > 6 的近期历史发给模型）
+        run_resp = client.post(
+            "/api/v1/ag-ui/runs",
+            headers=headers,
+            json={
+                "threadId": sess_uid,
+                "messages": [{"id": "m_cmp_next", "role": "user", "content": "基于前序讨论给我最终落地步骤"}],
+                "forwardedProps": {"thinking_mode": "disabled", "idempotency_key": f"cmp_next_{suffix}"},
+            },
+        )
+        assert run_resp.status_code == 200
+
+        # 4. 清除压缩，恢复完整历史
+        clr_resp = client.delete(f"/api/v1/sessions/{sess_uid}/compact", headers=headers)
+        assert clr_resp.status_code == 200
+        detail_after = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+        assert detail_after["context_summary"] is None
+        assert detail_after["compaction"] is None
+
+
+def test_ag_ui_auto_creates_session_when_thread_id_omitted(monkeypatch):
+    """使用 API Key 调用 AG-UI 且省略 threadId 时，服务端自动创建会话并在响应头返回 X-Session-Uid；审批恢复缺 threadId 返回 400。"""
+    _force_demo_snapshot(monkeypatch)
+    with TestClient(create_app()) as client:
+        session_headers = _login_headers(client)
+
+        # 1. 创建一个程序调用 API Key
+        key_resp = client.post(
+            "/api/v1/auth/api-keys",
+            headers=session_headers,
+            json={"name": "AG-UI 自动建会话测试密钥", "scopes": ["*"]},
+        )
+        assert key_resp.status_code == 201
+        api_key = key_resp.json()["data"]["api_key"]
+        assert api_key.startswith("yp_sk_")
+        api_key_headers = {"Authorization": f"Bearer {api_key}"}
+
+        # 2. 不传 threadId 与 runId 直接发起 AG-UI SSE 流式对话
+        run_resp = client.post(
+            "/api/v1/ag-ui/runs",
+            headers=api_key_headers,
+            json={"messages": [{"role": "user", "content": "你好，自动建会话测试"}]},
+        )
+        assert run_resp.status_code == 200
+        auto_session_uid = run_resp.headers.get("X-Session-Uid")
+        auto_run_uid = run_resp.headers.get("X-Run-Uid")
+        assert auto_session_uid and auto_session_uid.startswith("sess_")
+        assert auto_run_uid and auto_run_uid.startswith("run_")
+        assert "RUN_STARTED" in run_resp.text
+        assert "RUN_FINISHED" in run_resp.text
+
+        # 3. 校验自动创建的会话已持久化且包含用户输入与助手回复
+        detail_resp = client.get(f"/api/v1/sessions/{auto_session_uid}", headers=api_key_headers)
+        assert detail_resp.status_code == 200
+        detail_data = detail_resp.json()["data"]
+        assert detail_data["session_uid"] == auto_session_uid
+        roles = [m["role"] for m in detail_data["messages"]]
+        assert "user" in roles
+        assert "assistant" in roles
+
+        # 4. 审批恢复请求若未提供 threadId，应返回 400
+        bad_resume_resp = client.post(
+            "/api/v1/ag-ui/runs",
+            headers=api_key_headers,
+            json={
+                "resume": [
+                    {
+                        "interruptId": "int_missing_thread",
+                        "status": "resolved",
+                        "payload": {"approved": True},
+                    }
+                ]
+            },
+        )
+        assert bad_resume_resp.status_code == 400
+
+
+def test_p0_pagination_and_message_cursor():
+    """验证 P0 列表标准分页（sessions/runs）与单会话消息倒序游标懒加载（before_seq）。"""
+    import shortuuid
+    from sqlalchemy import select
+
+    from app.core.enums import MessageRole, MessageState, MessageVisibility
+    from app.db.session import AsyncSessionLocal
+    from app.models.sessions.agent_session import AgentSession
+    from app.models.sessions.session_message import SessionMessage
+
+    suffix = shortuuid.uuid()[:6]
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+
+        # 1. 创建 3 条带相同前缀的会话，验证 sessions 分页与 q 搜索
+        created_uids: list[str] = []
+        for idx in range(1, 4):
+            s = client.post(
+                "/api/v1/sessions",
+                headers=headers,
+                json={"title": f"分页测试_{suffix}_{idx}"},
+            ).json()["data"]
+            created_uids.append(s["session_uid"])
+
+        page1 = client.get(f"/api/v1/sessions?q=分页测试_{suffix}&page=1&page_size=2", headers=headers).json()["data"]
+        assert page1["total"] == 3
+        assert page1["page"] == 1
+        assert page1["page_size"] == 2
+        assert page1["has_more"] is True
+        assert len(page1["items"]) == 2
+
+        page2 = client.get(f"/api/v1/sessions?q=分页测试_{suffix}&page=2&page_size=2", headers=headers).json()["data"]
+        assert page2["total"] == 3
+        assert page2["has_more"] is False
+        assert len(page2["items"]) == 1
+        ids_p1 = {x["session_uid"] for x in page1["items"]}
+        ids_p2 = {x["session_uid"] for x in page2["items"]}
+        assert ids_p1.isdisjoint(ids_p2)
+        assert ids_p1 | ids_p2 == set(created_uids)
+
+        # 2. 往第一条会话写入 8 条消息，验证首屏 message_limit=3 与 before_seq 游标分页
+        target_sess = created_uids[0]
+
+        async def _seed_messages() -> None:
+            async with AsyncSessionLocal() as db:
+                sess = (await db.execute(select(AgentSession).where(AgentSession.session_uid == target_sess))).scalars().first()
+                assert sess is not None
+                for seq in range(1, 9):
+                    db.add(
+                        SessionMessage(
+                            message_uid=f"msg_pg_{suffix}_{seq}",
+                            session_uid=target_sess,
+                            seq=seq,
+                            role=MessageRole.USER if seq % 2 == 1 else MessageRole.ASSISTANT,
+                            state=MessageState.COMPLETED,
+                            visibility=MessageVisibility.PUBLIC,
+                            content_text=f"第 {seq} 条消息",
+                        )
+                    )
+                sess.last_message_seq = 8
+                await db.commit()
+
+        asyncio.run(_seed_messages())
+
+        detail = client.get(f"/api/v1/sessions/{target_sess}?message_limit=3", headers=headers).json()["data"]
+        assert detail["total_messages"] == 8
+        assert detail["has_more_messages"] is True
+        assert detail["earliest_message_seq"] == 6
+        assert [m["seq"] for m in detail["messages"]] == [6, 7, 8]
+
+        older_1 = client.get(
+            f"/api/v1/sessions/{target_sess}/messages?before_seq={detail['earliest_message_seq']}&limit=3",
+            headers=headers,
+        ).json()["data"]
+        assert older_1["has_more"] is True
+        assert older_1["next_before_seq"] == 3
+        assert [m["seq"] for m in older_1["items"]] == [3, 4, 5]
+
+        older_2 = client.get(
+            f"/api/v1/sessions/{target_sess}/messages?before_seq={older_1['next_before_seq']}&limit=3",
+            headers=headers,
+        ).json()["data"]
+        assert older_2["has_more"] is False
+        assert older_2["next_before_seq"] is None
+        assert [m["seq"] for m in older_2["items"]] == [1, 2]
+
+        # 3. 验证 /api/v1/runs 返回标准分页信封
+        runs_page = client.get("/api/v1/runs?page=1&page_size=2", headers=headers).json()["data"]
+        assert isinstance(runs_page["items"], list)
+        assert runs_page["page"] == 1
+        assert runs_page["page_size"] == 2
+        assert isinstance(runs_page["total"], int)
+        assert isinstance(runs_page["has_more"], bool)
+
+
+def test_p1_management_pagination_and_field_trimming():
+    """验证全部 P1 管理台列表统一返回分页信封，且 Agent/Skills 列表裁剪大字段、详情接口完整返回。"""
+    import shortuuid
+
+    suffix = shortuuid.uuid()[:6].lower()
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+
+        # 1. Agents 分页且列表不包含 system_prompt，详情包含 system_prompt
+        ag_page = client.get("/api/v1/agents?page=1&page_size=2", headers=headers).json()["data"]
+        assert {"items", "total", "page", "page_size", "has_more"} <= set(ag_page.keys())
+        assert ag_page["total"] >= 1
+        assert len(ag_page["items"]) <= 2
+        assert "system_prompt" not in ag_page["items"][0]
+
+        ag_detail = client.get(f"/api/v1/agents/{ag_page['items'][0]['agent_uid']}", headers=headers).json()["data"]
+        assert "system_prompt" in ag_detail
+
+        # 2. Skills 创建后验证列表裁剪 instructions_markdown + 详情接口返回完整正文
+        sk_created = client.post(
+            "/api/v1/skills",
+            headers=headers,
+            json={
+                "code": f"trim_skill_{suffix}",
+                "name": f"裁剪测试技能_{suffix}",
+                "description": "用于测试分页与大字段裁剪",
+                "instructions_markdown": "# 详细指令\n这是很长的技能正文内容。",
+            },
+        ).json()["data"]
+        skill_uid = sk_created["skill_uid"]
+        try:
+            sk_page = client.get(f"/api/v1/skills?q=裁剪测试技能_{suffix}&page=1&page_size=5", headers=headers).json()["data"]
+            assert sk_page["total"] == 1
+            sk_row = sk_page["items"][0]
+            assert "instructions_markdown" not in sk_row
+            assert sk_row["has_instructions"] is True
+
+            sk_detail = client.get(f"/api/v1/skills/{skill_uid}", headers=headers).json()["data"]
+            assert "这是很长的技能正文内容" in (sk_detail.get("instructions_markdown") or "")
+        finally:
+            client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)
+
+        # 3. 校验其余全部 P1 列表接口统一返回标准分页信封
+        for path in (
+            "/api/v1/knowledge-bases",
+            "/api/v1/tools",
+            "/api/v1/mcp-servers",
+            "/api/v1/llm/providers",
+            "/api/v1/llm/models",
+            "/api/v1/auth/api-keys",
+        ):
+            resp = client.get(f"{path}?page=1&page_size=5", headers=headers)
+            assert resp.status_code == 200, path
+            data = resp.json()["data"]
+            assert {"items", "total", "page", "page_size", "has_more"} <= set(data.keys()), path
+            assert isinstance(data["items"], list), path
+            assert data["page"] == 1
+            assert data["page_size"] == 5

@@ -1,0 +1,37 @@
+# Version control & IDE
+.git
+.gitignore
+.vscode
+.idea
+*.swp
+.DS_Store
+
+# Python local env & caches
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+
+# Local databases & runtime files
+*.db
+*.db-shm
+*.db-wal
+logs/
+storage/
+
+# Local secrets (never bake into image)
+.env
+.env.*
+!.env.example
+!.env.docker.example
+
+# Frontend (built by web/Dockerfile)
+web/
+node_modules/
+
+# Docs & tests
+tests/
+docs/
+README.md

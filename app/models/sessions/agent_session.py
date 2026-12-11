@@ -18,6 +18,7 @@ class AgentSession(CustomBaseModel):
     __table_args__ = (
         Index("uq_yp_agent_session_uid", "session_uid", unique=True),
         Index("idx_yp_agent_session_user_state", "user_id", "state", "update_time"),
+        Index("idx_yp_agent_session_user_updated", "user_id", "is_deleted", "update_time", "id"),
         {
             "comment": "多 Agent 会话表",
         },

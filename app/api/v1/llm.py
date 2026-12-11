@@ -20,13 +20,16 @@ from app.services.llm import llm_service
 router = APIRouter(prefix="/llm", tags=["模型与供应商"])
 
 
-@router.get("/providers", summary="查询模型供应商列表")
+@router.get("/providers", summary="分页查询模型供应商列表")
 async def get_providers(
+    q: str | None = Query(default=None, description="按名称、编码或地址搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回全部未删除的模型供应商配置（密钥已脱敏）。"""
-    return api_response(data=await llm_service.list_providers(db))
+    """分页返回未删除的模型供应商配置（密钥已脱敏）。"""
+    return api_response(data=await llm_service.list_providers(db, q=q, page=page, page_size=page_size))
 
 
 @router.post("/providers", summary="新增模型供应商")
@@ -81,14 +84,17 @@ async def discover_provider_models(
     return api_response(data=await llm_service.discover_provider_models(db, provider_uid))
 
 
-@router.get("/models", summary="查询模型目录列表")
+@router.get("/models", summary="分页查询模型目录列表")
 async def get_models(
     provider_uid: str | None = Query(default=None, description="按供应商 UID 筛选"),
+    q: str | None = Query(default=None, description="按展示名称或模型编码搜索"),
+    page: int = Query(default=1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """返回全部未删除的模型目录配置。"""
-    return api_response(data=await llm_service.list_models(db, provider_uid))
+    """分页返回未删除的模型目录配置。"""
+    return api_response(data=await llm_service.list_models(db, provider_uid, q=q, page=page, page_size=page_size))
 
 
 @router.post("/models", summary="新增模型目录配置")
