@@ -2957,3 +2957,498 @@ def test_p1_management_pagination_and_field_trimming():
             assert isinstance(data["items"], list), path
             assert data["page"] == 1
             assert data["page_size"] == 5
+
+
+def test_script_tools_subprocess_and_opensandbox_mock():
+    """验证 Python / Shell 脚本工具在线试运行、环境变量剥离、超时进程组强杀以及 OpenSandbox 后端适配器。"""
+    import asyncio
+    import uuid
+    from types import SimpleNamespace
+
+    from app.core.enums import ToolExecutionType
+    from app.runtime.harness.script_executor import OpenSandboxScriptExecutor
+
+    suffix = uuid.uuid4().hex[:6]
+    created_uids: list[str] = []
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        try:
+            # 1. Python 脚本：验证 stdin JSON、SECRET_KEY 剥离、白名单 env 透传
+            py_script = (
+                "import json, os, sys\n"
+                "args = json.loads(sys.stdin.read() or '{}')\n"
+                "out = {\n"
+                "    'echo': args.get('msg', ''),\n"
+                "    'has_secret': 'SECRET_KEY' in os.environ,\n"
+                "    'custom_flag': os.environ.get('YP_TEST_FLAG', ''),\n"
+                "}\n"
+                "print(json.dumps(out, ensure_ascii=False))\n"
+            )
+            r_py = client.post(
+                "/api/v1/tools",
+                headers=headers,
+                json={
+                    "code": f"py_echo_{suffix}",
+                    "name": f"Python 回显脚本 {suffix}",
+                    "description": "测试 Python 沙箱执行与环境变量隔离",
+                    "source_type": "custom_tool",
+                    "execution_type": "python_script",
+                    "risk_level": "external_side_effect",
+                    "default_requires_approval": True,
+                    "allow_auto_match": True,
+                    "tags_json": ["python", "echo"],
+                    "input_schema_json": {"type": "object", "properties": {"msg": {"type": "string"}}},
+                    "execution_config_json": {
+                        "script_content": py_script,
+                        "allowed_env": {"YP_TEST_FLAG": "safe_ok", "SECRET_KEY": "should_be_blocked"},
+                    },
+                    "timeout_seconds": 10,
+                    "is_enabled": True,
+                },
+            )
+            assert r_py.status_code == 201, r_py.text
+            py_uid = r_py.json()["data"]["tool_uid"]
+            created_uids.append(py_uid)
+
+            t_py = client.post(
+                f"/api/v1/tools/{py_uid}/test",
+                headers=headers,
+                json={"arguments": {"msg": "hello-ypoint"}},
+            )
+            assert t_py.status_code == 200, t_py.text
+            py_res = t_py.json()["data"]
+            assert py_res["ok"] is True
+            assert py_res["sandbox_mode"] == "subprocess"
+            assert py_res["exit_code"] == 0
+            parsed = json.loads(py_res["stdout"])
+            assert parsed["echo"] == "hello-ypoint"
+            assert parsed["has_secret"] is False
+            assert parsed["custom_flag"] == "safe_ok"
+
+            # 2. Shell 脚本：验证 stdin JSON 执行
+            sh_script = '#!/usr/bin/env bash\nset -euo pipefail\npayload="$(cat)"\necho "SH_OK:${payload}"\n'
+            r_sh = client.post(
+                "/api/v1/tools",
+                headers=headers,
+                json={
+                    "code": f"sh_echo_{suffix}",
+                    "name": f"Shell 回显脚本 {suffix}",
+                    "description": "测试 Shell 沙箱执行",
+                    "source_type": "custom_tool",
+                    "execution_type": "shell_script",
+                    "risk_level": "external_side_effect",
+                    "default_requires_approval": True,
+                    "allow_auto_match": False,
+                    "input_schema_json": {"type": "object", "properties": {"host": {"type": "string"}}},
+                    "execution_config_json": {"script_content": sh_script},
+                    "timeout_seconds": 10,
+                    "is_enabled": True,
+                },
+            )
+            assert r_sh.status_code == 201, r_sh.text
+            sh_uid = r_sh.json()["data"]["tool_uid"]
+            created_uids.append(sh_uid)
+
+            t_sh = client.post(
+                f"/api/v1/tools/{sh_uid}/test",
+                headers=headers,
+                json={"arguments": {"host": "127.0.0.1"}},
+            )
+            assert t_sh.status_code == 200
+            sh_res = t_sh.json()["data"]
+            assert sh_res["ok"] is True
+            assert "SH_OK:" in sh_res["stdout"]
+            assert "127.0.0.1" in sh_res["stdout"]
+
+            # 3. 超时强杀校验
+            r_slow = client.post(
+                "/api/v1/tools",
+                headers=headers,
+                json={
+                    "code": f"py_timeout_{suffix}",
+                    "name": f"超时测试脚本 {suffix}",
+                    "description": "验证子进程超时强杀",
+                    "source_type": "custom_tool",
+                    "execution_type": "python_script",
+                    "risk_level": "external_side_effect",
+                    "execution_config_json": {"script_content": "import time\ntime.sleep(5)\nprint('late')\n"},
+                    "timeout_seconds": 1,
+                    "is_enabled": True,
+                },
+            )
+            assert r_slow.status_code == 201
+            slow_uid = r_slow.json()["data"]["tool_uid"]
+            created_uids.append(slow_uid)
+
+            t_slow = client.post(f"/api/v1/tools/{slow_uid}/test", headers=headers, json={"arguments": {}})
+            assert t_slow.status_code == 200
+            slow_res = t_slow.json()["data"]
+            assert slow_res["ok"] is False
+            assert slow_res["timed_out"] is True
+        finally:
+            for uid in created_uids:
+                client.delete(f"/api/v1/tools/{uid}", headers=headers)
+
+    # 4. OpenSandbox 后端适配器 mock 校验（无需真实 OpenSandbox Server）
+    events_log: list[str] = []
+
+    class _FakeFiles:
+        async def write_files(self, entries):
+            for entry in entries:
+                path = entry["path"] if isinstance(entry, dict) else entry.path
+                data = entry["data"] if isinstance(entry, dict) else entry.data
+                events_log.append(f"write:{path}:{len(data)}")
+
+    class _FakeCommands:
+        async def run(self, cmd: str):
+            events_log.append(f"run:{cmd}")
+            return SimpleNamespace(
+                exit_code=0,
+                logs=SimpleNamespace(
+                    stdout=[SimpleNamespace(text='{"opensandbox": true}')],
+                    stderr=[],
+                ),
+            )
+
+    class _FakeSandbox:
+        files = _FakeFiles()
+        commands = _FakeCommands()
+
+        async def destroy(self):
+            events_log.append("destroy")
+
+    async def _fake_factory(**kwargs):
+        events_log.append(f"create:{kwargs.get('image')}:proxy={kwargs.get('use_server_proxy')}")
+        return _FakeSandbox()
+
+    executor = OpenSandboxScriptExecutor()
+    os_res = asyncio.run(
+        executor.execute(
+            execution_type=ToolExecutionType.PYTHON_SCRIPT,
+            script_content="print('ok')",
+            arguments={"k": 1},
+            timeout_seconds=15,
+            sandbox_image="python:3.12-slim",
+            sandbox_factory=_fake_factory,
+        )
+    )
+    assert os_res.ok is True
+    assert os_res.sandbox_mode == "opensandbox"
+    assert '{"opensandbox": true}' in os_res.stdout
+    assert any(e.startswith("create:python:3.12-slim:proxy=") for e in events_log)
+    assert any(e.startswith("write:/tmp/yp_tool.py:") for e in events_log)
+    assert any(e.startswith("write:/tmp/yp_args.json:") for e in events_log)
+    assert "destroy" in events_log
+
+
+def test_custom_tool_two_layer_routing_and_approval(monkeypatch):
+    """验证自定义 .py 工具的 Layer 1 自动匹配/手动勾选路由、Run Inspector 观测以及 Phase 4A HITL 审批闭环。"""
+    import uuid
+
+    from pydantic_ai.models.test import TestModel
+
+    from app.runtime.engine import pydantic_runner
+    from app.services.agents import agent_service
+    from app.services.runs import run_service
+
+    suffix = uuid.uuid4().hex[:6]
+    auto_code = f"audit_log_{suffix}"
+    manual_code = f"manual_only_{suffix}"
+
+    async def _fake_provider_cfg(_provider_uid: str):
+        return {
+            "provider_code": "mock_real",
+            "provider_type": "openai_compatible",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "api_key": "sk-mock",
+            "timeout_seconds": 30,
+            "max_retries": 0,
+            "extra_headers": {},
+        }
+
+    async def _fake_creds(_provider_uid: str):
+        return "sk-mock", "http://127.0.0.1:9999/v1", "openai_compatible"
+
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_runtime_config", _fake_provider_cfg)
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_credentials", _fake_creds)
+    monkeypatch.setattr(
+        pydantic_runner,
+        "build_pydantic_ai_model",
+        lambda **_kwargs: TestModel(call_tools=[auto_code]),
+    )
+
+    real_build_snapshot = agent_service.build_agent_config_snapshot
+
+    async def _snapshot_with_real_model(db, agent_uid, **kwargs):
+        snap = await real_build_snapshot(db, agent_uid, **kwargs)
+        snap["model"]["provider_code"] = "mock_real"
+        snap["model"]["model_code"] = "mock-real-model"
+        return snap
+
+    monkeypatch.setattr(agent_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+    monkeypatch.setattr(run_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+
+    created_tool_uids: list[str] = []
+    agent_uid: str | None = None
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        try:
+            # 1. 创建开启自动匹配的 Python 工具（需审批）
+            r1 = client.post(
+                "/api/v1/tools",
+                headers=headers,
+                json={
+                    "code": auto_code,
+                    "name": f"日志异常审计脚本 {suffix}",
+                    "description": "扫描并统计服务日志中的异常告警次数",
+                    "source_type": "custom_tool",
+                    "execution_type": "python_script",
+                    "risk_level": "external_side_effect",
+                    "default_requires_approval": True,
+                    "allow_auto_match": True,
+                    "tags_json": [f"audit_{suffix}", "日志审计"],
+                    "input_schema_json": {
+                        "type": "object",
+                        "properties": {"service": {"type": "string"}},
+                        "required": ["service"],
+                    },
+                    "execution_config_json": {
+                        "script_content": (
+                            "import json, sys\n"
+                            "args = json.loads(sys.stdin.read() or '{}')\n"
+                            "print(json.dumps({'audited': True, 'service': args.get('service', 'unknown')}))\n"
+                        )
+                    },
+                    "is_enabled": True,
+                },
+            )
+            assert r1.status_code == 201, r1.text
+            auto_uid = r1.json()["data"]["tool_uid"]
+            created_tool_uids.append(auto_uid)
+
+            # 2. 创建关闭自动匹配且关闭默认审批的手动工具（即使风险等级为 external_side_effect 也不应强行要求审批）
+            r2 = client.post(
+                "/api/v1/tools",
+                headers=headers,
+                json={
+                    "code": manual_code,
+                    "name": f"仅手动脚本 {suffix}",
+                    "description": "只能通过对话手动勾选挂载",
+                    "source_type": "custom_tool",
+                    "execution_type": "python_script",
+                    "risk_level": "external_side_effect",
+                    "default_requires_approval": False,
+                    "allow_auto_match": False,
+                    "execution_config_json": {"script_content": "print('manual_ok')\n"},
+                    "is_enabled": True,
+                },
+            )
+            assert r2.status_code == 201, r2.text
+            manual_uid = r2.json()["data"]["tool_uid"]
+            created_tool_uids.append(manual_uid)
+
+            # 3. 创建一个未显式绑定任何工具的 Agent（纯靠 Layer 1 自动匹配 + 手动勾选）
+            models = client.get("/api/v1/llm/models?page=1&page_size=20", headers=headers).json()["data"]["items"]
+            chat_model = next(m for m in models if "chat" in (m.get("capabilities_json") or ["chat"]))
+            ag_resp = client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "code": f"tool_route_ag_{suffix}",
+                    "name": f"工具路由测试 Agent {suffix}",
+                    "model_uid": chat_model["model_uid"],
+                    "system_prompt": "你是运维审计助手",
+                    "runtime_settings_json": {"approval_policy": "on_risky_tools"},
+                },
+            )
+            assert ag_resp.status_code == 201, ag_resp.text
+            agent_uid = ag_resp.json()["data"]["agent_uid"]
+
+            sess_uid = client.post(
+                "/api/v1/sessions",
+                headers=headers,
+                json={"default_agent_uid": agent_uid, "title": f"脚本工具路由审批 {suffix}"},
+            ).json()["data"]["session_uid"]
+
+            # 4. 发起对话：消息命中 auto_code 的标签 + 手动勾选 manual_uid
+            run_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_t1", "role": "user", "content": f"请执行 audit_{suffix} 日志审计检查"}],
+                    "forwardedProps": {
+                        "thinking_mode": "disabled",
+                        "extra_tool_uids": [manual_uid],
+                        "idempotency_key": f"tr_{suffix}",
+                    },
+                },
+            )
+            assert run_resp.status_code == 200
+            assert "waiting_resume" in run_resp.text
+
+            detail = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+            assert len(detail["pending_interrupts"]) == 1
+            intr = detail["pending_interrupts"][0]
+            assert intr["request_payload"]["tool_name"] == auto_code
+            run_uid = detail["last_run_uid"]
+
+            # 5. 检查 Run Inspector 的 tool_routing 字段
+            tree_before = client.get(f"/api/v1/runs/{run_uid}/tree", headers=headers).json()["data"]
+            routing = tree_before.get("tool_routing")
+            assert routing is not None
+            selected_by_code = {item["code"]: item for item in routing["selected"]}
+            assert auto_code in selected_by_code
+            assert selected_by_code[auto_code]["match_source"] == "auto_matched"
+            assert selected_by_code[auto_code]["execution_type"] == "python_script"
+            assert selected_by_code[auto_code]["requires_approval"] is True
+            assert manual_code in selected_by_code
+            assert selected_by_code[manual_code]["match_source"] == "pinned_user"
+            assert selected_by_code[manual_code]["requires_approval"] is False
+
+            # 6. 批准执行并校验脚本真实运行收口
+            res_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "runId": run_uid,
+                    "messages": [],
+                    "resume": [
+                        {
+                            "interruptId": intr["interrupt_uid"],
+                            "toolCallId": intr["tool_call_id"],
+                            "status": "resolved",
+                            "payload": {"approved": True},
+                        }
+                    ],
+                    "forwardedProps": {"idempotency_key": f"tr_res_{suffix}"},
+                },
+            )
+            assert res_resp.status_code == 200
+            tree_after = client.get(f"/api/v1/runs/{run_uid}/tree", headers=headers).json()["data"]
+            assert tree_after["runs"][0]["state"] == "completed"
+            invs = [i for i in tree_after["tool_invocations"] if i["tool_name"] == auto_code]
+            assert len(invs) == 1
+            assert invs[0]["state"] == "completed"
+
+            # 7. 关闭该工具的「默认需人工审批」（保持 risk_level=external_side_effect），再次调用应免审批直接完成
+            upd_resp = client.put(
+                f"/api/v1/tools/{auto_uid}",
+                headers=headers,
+                json={"default_requires_approval": False},
+            )
+            assert upd_resp.status_code == 200
+            assert upd_resp.json()["data"]["default_requires_approval"] is False
+
+            run_no_app = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_t2", "role": "user", "content": f"再次执行 audit_{suffix} 日志审计"}],
+                    "forwardedProps": {
+                        "thinking_mode": "disabled",
+                        "idempotency_key": f"tr_noapp_{suffix}",
+                    },
+                },
+            )
+            assert run_no_app.status_code == 200
+            assert "waiting_resume" not in run_no_app.text
+            detail2 = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+            assert len(detail2["pending_interrupts"]) == 0
+            tree2 = client.get(f"/api/v1/runs/{detail2['last_run_uid']}/tree", headers=headers).json()["data"]
+            assert tree2["runs"][0]["state"] == "completed"
+            sel2 = {item["code"]: item for item in tree2["tool_routing"]["selected"]}
+            assert sel2[auto_code]["requires_approval"] is False
+        finally:
+            if agent_uid:
+                client.delete(f"/api/v1/agents/{agent_uid}", headers=headers)
+            for uid in created_tool_uids:
+                client.delete(f"/api/v1/tools/{uid}", headers=headers)
+
+
+def test_pgvector_helper_and_sqlite_fallback():
+    """验证 pgvector 向量字面量格式化与 SQLite 环境下透明降级为 python_cosine / none。"""
+    import asyncio
+    import uuid
+
+    import httpx
+
+    from app.db.session import AsyncSessionLocal
+    from app.services.knowledge.pgvector_store import format_pgvector_literal, is_postgres_session, pgvector_status_summary
+    from app.services.knowledge.rag_service import retrieve_from_knowledge_bases
+
+    assert format_pgvector_literal([0.1, 0.25, -0.5]) == "[0.1,0.25,-0.5]"
+
+    async def _check_sqlite_flag():
+        async with AsyncSessionLocal() as db:
+            assert is_postgres_session(db) is False
+            status = pgvector_status_summary(db)
+            assert status["is_postgresql"] is False
+            assert status["pgvector_ready"] is False
+
+    asyncio.run(_check_sqlite_flag())
+
+    # 结合真实 SQLite 知识库验证 vector_engine 字段（有 Embedding -> python_cosine；仅关键词 -> none）
+    suffix = uuid.uuid4().hex[:6]
+
+    def _mock_embed(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        inputs = body.get("input") or []
+        data = [{"index": i, "embedding": [0.8, 0.2, 0.1, 0.0]} for i in range(len(inputs))]
+        return httpx.Response(200, json={"data": data})
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        # 取任一已有模型作为 mock embedding 模型（仅通过 http_transport 拦截）
+        models = client.get("/api/v1/llm/models?page=1&page_size=20", headers=headers).json()["data"]["items"]
+        any_model_uid = models[0]["model_uid"]
+        kb_resp = client.post(
+            "/api/v1/knowledge-bases",
+            headers=headers,
+            json={
+                "code": f"pgvec_fb_{suffix}",
+                "name": f"pgvector 降级测试库 {suffix}",
+                "description": "测试 SQLite 降级 vector_engine",
+                "embedding_model_uid": any_model_uid,
+                "default_retrieval_mode": "hybrid",
+            },
+        )
+        assert kb_resp.status_code == 201
+        kb_uid = kb_resp.json()["data"]["kb_uid"]
+        try:
+            async def _upload_and_query():
+                from io import BytesIO
+                from fastapi import UploadFile
+
+                from app.services.knowledge.rag_service import upload_kb_document
+
+                transport = httpx.MockTransport(_mock_embed)
+                async with AsyncSessionLocal() as db:
+                    up = UploadFile(filename="pgvec_test.md", file=BytesIO(b"# Architecture\npgvector fallback test content."))
+                    await upload_kb_document(db, kb_uid=kb_uid, owner_id=1, file=up, http_transport=transport)
+                    res_vec = await retrieve_from_knowledge_bases(
+                        db,
+                        kb_uids=[kb_uid],
+                        query="pgvector fallback",
+                        retrieval_mode="hybrid",
+                        http_transport=transport,
+                    )
+                    assert res_vec["vector_engine"] == "python_cosine"
+                    assert res_vec["used_vector"] is True
+                    assert len(res_vec["hits"]) >= 1
+
+                    res_kw = await retrieve_from_knowledge_bases(
+                        db,
+                        kb_uids=[kb_uid],
+                        query="pgvector fallback",
+                        retrieval_mode="keyword",
+                    )
+                    assert res_kw["vector_engine"] == "none"
+
+            asyncio.run(_upload_and_query())
+        finally:
+            client.delete(f"/api/v1/knowledge-bases/{kb_uid}", headers=headers)

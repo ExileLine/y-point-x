@@ -9,7 +9,7 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ApprovalPolicy, ToolCallability, ToolRiskLevel
+from app.core.enums import ApprovalPolicy, ToolCallability
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.agents.agent_profile import AgentProfile
 from app.models.knowledge.agent_kb_binding import AgentKbBinding
@@ -27,6 +27,7 @@ from app.runtime.engine.kb_matcher import resolve_kb_candidates_for_turn
 from app.runtime.engine.mcp_matcher import resolve_mcp_candidates_for_turn
 from app.runtime.engine.skill_matcher import resolve_skill_candidates_for_turn
 from app.runtime.engine.subagent_matcher import load_available_subagents, match_subagents_for_message
+from app.runtime.engine.tool_matcher import resolve_tool_candidates_for_turn
 from app.schemas.agents.agent import (
     AgentCreateIn,
     AgentRuntimeSettings,
@@ -70,18 +71,16 @@ def resolve_effective_approval(
     approval_policy: str,
     binding_override: bool | None,
     default_requires_approval: bool,
-    risk_level: str,
+    risk_level: str = "",
 ) -> bool:
-    """按四级优先级判定单次工具调用是否需要人工审批。"""
+    """按优先级判定单次工具调用是否需要人工审批（遵循工具自身的 default_requires_approval 开关）。"""
+    _ = risk_level
     if binding_override is not None:
         return binding_override
     if approval_policy == ApprovalPolicy.ALWAYS:
         return True
     if approval_policy == ApprovalPolicy.ON_RISKY_TOOLS:
-        return default_requires_approval or risk_level in {
-            ToolRiskLevel.WRITE_DESTRUCTIVE,
-            ToolRiskLevel.EXTERNAL_SIDE_EFFECT,
-        }
+        return bool(default_requires_approval)
     return False
 
 
@@ -361,6 +360,7 @@ async def build_agent_config_snapshot(
     extra_skill_uids: list[str] | None = None,
     extra_mcp_uids: list[str] | None = None,
     extra_kb_uids: list[str] | None = None,
+    extra_tool_uids: list[str] | None = None,
 ) -> dict:
     """构建无明文密钥的完整 Agent 运行时配置快照，并按用户消息动态匹配候选子 Agent。"""
     agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
@@ -401,7 +401,7 @@ async def build_agent_config_snapshot(
         "recommended_uids": routing["recommended_uids"],
     }
 
-    tools: list[dict] = []
+    agent_bound_tools: list[dict] = []
     tool_bindings = (
         await db.execute(
             select(AgentToolBinding)
@@ -427,7 +427,7 @@ async def build_agent_config_snapshot(
             default_requires_approval=tool.default_requires_approval,
             risk_level=tool.risk_level,
         )
-        tools.append(
+        agent_bound_tools.append(
             {
                 "tool_uid": tool.tool_uid,
                 "code": tool.code,
@@ -436,13 +436,36 @@ async def build_agent_config_snapshot(
                 "source_type": tool.source_type,
                 "execution_type": tool.execution_type,
                 "risk_level": tool.risk_level,
+                "default_requires_approval": bool(tool.default_requires_approval),
                 "effective_requires_approval": effective_approval,
                 "timeout_seconds": tool.timeout_seconds,
                 "input_schema_json": tool.input_schema_json or {},
                 "execution_config_json": tool.execution_config_json or {},
                 "parameter_overrides": tb.parameter_overrides_json or {},
+                "tags": list(tool.tags_json or []),
             }
         )
+
+    all_enabled_tools = (
+        await db.execute(
+            select(ToolDefinition)
+            .where(
+                ToolDefinition.is_enabled.is_(True),
+                ToolDefinition.is_deleted == 0,
+                ToolDefinition.is_builtin.is_(False),
+            )
+            .order_by(ToolDefinition.id.asc())
+        )
+    ).scalars().all()
+    tool_route_result = resolve_tool_candidates_for_turn(
+        user_message=user_message,
+        agent_bound_specs=agent_bound_tools,
+        pinned_user_uids=extra_tool_uids,
+        all_enabled_tools=list(all_enabled_tools),
+        approval_policy=approval_policy,
+    )
+    tools = tool_route_result["selected_tools"]
+    tool_routing = tool_route_result["tool_routing"]
 
     agent_bound_mcps: list[dict] = []
     mcp_bindings = (
@@ -642,6 +665,7 @@ async def build_agent_config_snapshot(
         "runtime_settings": runtime_settings,
         "subagent_routing": subagent_routing,
         "subagents": subagents,
+        "tool_routing": tool_routing,
         "tools": tools,
         "mcp_routing": mcp_routing,
         "mcp_servers": mcp_servers,

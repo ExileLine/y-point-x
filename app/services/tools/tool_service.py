@@ -2,26 +2,35 @@
 # @Author  : yangyuexiong
 # @File    : tool_service.py
 
+import json
+import re
+import time
 from typing import Any
+from urllib.parse import quote, urlparse
 
+import httpx
 import shortuuid
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import McpHealthState
+from app.core.enums import McpHealthState, ToolExecutionType
 from app.core.security import encrypt_secret, mask_secret
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.base import shanghai_now
 from app.models.tools.mcp_server import McpServer
 from app.models.tools.tool_definition import ToolDefinition
 from app.runtime.harness.external_toolsets import probe_and_sync_mcp_server
+from app.runtime.harness.script_executor import execute_script_tool
 from app.schemas.tools.tool import (
     McpServerCreateIn,
     McpServerUpdateIn,
     ToolCreateIn,
+    ToolTestRunIn,
     ToolUpdateIn,
 )
+
+_URL_TEMPLATE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 
 def _serialize_tool(item: ToolDefinition) -> dict:
@@ -38,6 +47,8 @@ def _serialize_tool(item: ToolDefinition) -> dict:
         "input_schema_json": item.input_schema_json or {},
         "execution_config_json": item.execution_config_json or {},
         "default_requires_approval": item.default_requires_approval,
+        "allow_auto_match": bool(item.allow_auto_match),
+        "tags_json": list(item.tags_json or []),
         "timeout_seconds": item.timeout_seconds,
         "is_enabled": item.is_enabled,
         "is_builtin": item.is_builtin,
@@ -109,6 +120,8 @@ async def create_tool(db: AsyncSession, payload: ToolCreateIn, owner_id: int) ->
         input_schema_json=payload.input_schema_json,
         execution_config_json=payload.execution_config_json,
         default_requires_approval=payload.default_requires_approval,
+        allow_auto_match=payload.allow_auto_match,
+        tags_json=list(payload.tags_json or []),
         timeout_seconds=payload.timeout_seconds,
         is_enabled=payload.is_enabled,
         is_builtin=False,
@@ -144,6 +157,99 @@ async def delete_tool(db: AsyncSession, tool_uid: str) -> None:
     item.is_deleted = 1
     item.is_enabled = False
     await db.commit()
+
+
+async def test_custom_tool(db: AsyncSession, tool_uid: str, payload: ToolTestRunIn) -> dict[str, Any]:
+    """在线试运行自定义工具（支持 Python 脚本、Shell 脚本与 HTTP Webhook）。"""
+    item = (await db.execute(select(ToolDefinition).where(ToolDefinition.tool_uid == tool_uid, ToolDefinition.is_deleted == 0))).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="工具不存在", custom_code=10002)
+
+    exec_cfg = item.execution_config_json or {}
+    if item.execution_type in {ToolExecutionType.PYTHON_SCRIPT, ToolExecutionType.SHELL_SCRIPT}:
+        script_content = str(exec_cfg.get("script_content") or "")
+        allowed_env = exec_cfg.get("allowed_env") if isinstance(exec_cfg.get("allowed_env"), dict) else None
+        sandbox_mode = (payload.sandbox_mode or str(exec_cfg.get("sandbox_mode") or "")).strip() or None
+        sandbox_image = str(exec_cfg.get("sandbox_image") or "").strip() or None
+        res = await execute_script_tool(
+            execution_type=item.execution_type,
+            script_content=script_content,
+            arguments=payload.arguments or {},
+            timeout_seconds=int(item.timeout_seconds or 30),
+            allowed_env=allowed_env,
+            sandbox_mode=sandbox_mode,
+            sandbox_image=sandbox_image,
+        )
+        out = res.to_dict()
+        out["tool_uid"] = item.tool_uid
+        out["code"] = item.code
+        out["execution_type"] = item.execution_type
+        return out
+
+    if item.execution_type == ToolExecutionType.HTTP_WEBHOOK:
+        url_tpl = str(exec_cfg.get("url") or "").strip()
+        parsed = urlparse(url_tpl)
+        if not url_tpl or parsed.scheme not in {"http", "https"}:
+            raise CustomException(status_code=400, detail="HTTP 工具未配置合法 URL", custom_code=10005)
+        method = str(exec_cfg.get("method") or "POST").upper()
+        if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            method = "POST"
+        headers = {str(k): str(v) for k, v in (exec_cfg.get("headers") or {}).items()} if isinstance(exec_cfg.get("headers"), dict) else {}
+        args = dict(payload.arguments or {})
+        used: set[str] = set()
+
+        def _repl(m: re.Match[str]) -> str:
+            k = m.group(1)
+            if k in args:
+                used.add(k)
+                return quote(str(args[k]), safe="")
+            return m.group(0)
+
+        final_url = _URL_TEMPLATE_RE.sub(_repl, url_tpl)
+        remaining = {k: v for k, v in args.items() if k not in used}
+        req_kwargs: dict[str, Any] = {"headers": headers}
+        if method in {"GET", "DELETE"}:
+            if remaining:
+                req_kwargs["params"] = remaining
+        elif remaining:
+            req_kwargs["json"] = remaining
+
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=float(max(int(item.timeout_seconds or 30), 1))) as client:
+                resp = await client.request(method, final_url, **req_kwargs)
+            body = (resp.text or "")[:16000]
+            return {
+                "ok": resp.status_code < 400,
+                "tool_uid": item.tool_uid,
+                "code": item.code,
+                "execution_type": item.execution_type,
+                "sandbox_mode": "http",
+                "exit_code": resp.status_code,
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "timed_out": False,
+                "truncated": len(resp.text or "") > 16000,
+                "stdout": body,
+                "stderr": "" if resp.status_code < 400 else json.dumps({"status_code": resp.status_code, "url": final_url}, ensure_ascii=False),
+                "error_message": None if resp.status_code < 400 else f"HTTP 状态码 {resp.status_code}",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "tool_uid": item.tool_uid,
+                "code": item.code,
+                "execution_type": item.execution_type,
+                "sandbox_mode": "http",
+                "exit_code": None,
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "timed_out": isinstance(exc, httpx.TimeoutException),
+                "truncated": False,
+                "stdout": "",
+                "stderr": str(exc)[:500],
+                "error_message": f"HTTP 调用失败（{type(exc).__name__}）：{str(exc)[:200]}",
+            }
+
+    raise CustomException(status_code=400, detail=f"工具类型 {item.execution_type} 不支持在线试运行", custom_code=10005)
 
 
 async def list_mcp_servers(

@@ -145,3 +145,36 @@ docker compose --env-file .env.docker logs -f backend
 # 拉取代码后平滑重建发布
 docker compose --env-file .env.docker up -d --build backend frontend
 ```
+
+---
+
+## 6. 生产进阶能力：pgvector 向量加速与 OpenSandbox 脚本沙箱
+
+### 6.1 PostgreSQL `pgvector` 原生向量检索
+- `docker-compose.yml` 已默认使用 `pgvector/pgvector:pg16` 镜像，无需手工编译插件。
+- 当后端检测到数据库方言为 PostgreSQL 时，首次写入或检索知识库分块会自动幂等执行 `CREATE EXTENSION IF NOT EXISTS vector` 并为 `yp_kb_chunk` 补齐 `embedding_vec vector` 列，后续混合检索自动启用原生 `<=>` 余弦距离算子（检索结果中 `vector_engine="pgvector"`）。
+- 本地开发使用 SQLite 时会自动透明降级为应用内余弦相似度计算（`vector_engine="python_cosine"`），无需额外配置。
+
+### 6.2 OpenSandbox 生产级脚本沙箱（`.py` / `.sh` 自定义工具）
+- 默认模式 `SCRIPT_SANDBOX_MODE=subprocess`：使用 6 层本地进程隔离（`-I` / `--noprofile --norc`、环境变量白名单剥离、临时目录、进程组超时强杀、POSIX `setrlimit` 内存与 CPU 限制、64 KB 输出截断），普通 `docker compose --env-file .env.docker up -d` 开箱即用，无需挂载 `docker.sock`。
+- 生产强隔离模式 `SCRIPT_SANDBOX_MODE=opensandbox`：将用户自定义 `.py` / `.sh` 工具托管至独立的 [OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) 容器/微虚机池中执行（`opensandbox` Python SDK 已内置于后端镜像）。
+  - **方式 A：单机 Docker Compose 一键随编排启动（推荐单机生产）**
+    1. 在 `.env.docker` 中配置强密钥并开启代理模式：
+       ```env
+       SCRIPT_SANDBOX_MODE=opensandbox
+       OPENSANDBOX_DOMAIN=opensandbox:8080
+       OPENSANDBOX_API_KEY=replace-with-strong-opensandbox-key
+       OPENSANDBOX_USE_SERVER_PROXY=True
+       OPENSANDBOX_DEFAULT_IMAGE=python:3.12-slim
+       ```
+    2. 预拉取默认运行镜像（同时包含 `python3` 与 `bash`）：
+       ```bash
+       docker pull python:3.12-slim
+       ```
+    3. 使用 `--profile opensandbox` 启动全套服务（自动随 `postgres` / `redis` / `backend` / `frontend` 一并拉起 `opensandbox` 控制面）：
+       ```bash
+       docker compose --profile opensandbox --env-file .env.docker up -d --build
+       ```
+  - **方式 B：独立沙箱宿主机 / Kubernetes 集群（推荐高安全多租户生产）**
+    - 不加 `--profile opensandbox`，在独立节点或 K8s 集群（配合 gVisor / Kata Runtime）部署 `opensandbox-server`，然后在 `.env.docker` 中将 `OPENSANDBOX_DOMAIN` 与 `OPENSANDBOX_API_KEY` 指向外部控制面即可。
+  - 无论全局模式如何，均可在平台「工具与 MCP」中为单个脚本工具覆盖指定 `sandbox_mode`（`subprocess` 或 `opensandbox`）与容器镜像。

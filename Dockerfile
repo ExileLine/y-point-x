@@ -15,7 +15,7 @@ RUN apt-get update \
 
 # Copy dependency manifest first to leverage Docker layer cache.
 COPY pyproject.toml uv.lock* ./
-RUN uv pip install --system .
+RUN uv pip install --system -r pyproject.toml
 
 # Copy application source and Alembic migrations.
 COPY app ./app

@@ -101,6 +101,36 @@ def compose_system_instructions(
             )
         sections.append("\n".join(mcp_lines))
 
+    custom_tools = [
+        t
+        for t in (snapshot.get("tools") or [])
+        if str(t.get("execution_type") or "") in {"http_webhook", "python_script", "shell_script"}
+    ]
+    if custom_tools:
+        tool_source_labels = {
+            "pinned_user": "用户手动勾选",
+            "agent_bound": "Agent 绑定",
+            "auto_matched": "系统按消息自动匹配",
+        }
+        exec_type_labels = {
+            "http_webhook": "HTTP",
+            "python_script": "Python 脚本",
+            "shell_script": "Shell 脚本",
+        }
+        tool_lines = [
+            "【本轮候选自定义工具（HTTP / Python 脚本 / Shell 脚本）】",
+            "说明：以下工具仅为本轮挂载的候选集合，请根据用户真实目标自主判断是否需要调用；"
+            "若与当前问题无关，请直接作答而不要强行调用。高危或脚本工具调用时系统可能暂停等待人工审批。",
+        ]
+        for t in custom_tools:
+            src_label = tool_source_labels.get(str(t.get("match_source") or ""), "候选")
+            et_label = exec_type_labels.get(str(t.get("execution_type") or ""), "自定义")
+            desc = t.get("description") or t.get("name") or t.get("code")
+            reasons = t.get("match_reasons") or []
+            reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            tool_lines.append(f"- [{src_label} · {et_label}] {t.get('name', t.get('code'))} (code={t.get('code')}): {desc}{reason_str}")
+        sections.append("\n".join(tool_lines))
+
     knowledge_bases = snapshot.get("knowledge_bases") or []
     if knowledge_bases:
         kb_source_labels = {

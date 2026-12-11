@@ -6,6 +6,7 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Segmented,
   Select,
   Space,
   Switch,
@@ -13,10 +14,10 @@ import {
   Tabs,
   Tag,
 } from "antd";
-import { Pencil, Plus, RefreshCw, Trash2, Wrench } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Pencil, Play, Plus, RefreshCw, Trash2, Upload, Wrench } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 
-import { ApiError, request, type PaginatedResult } from "../api";
+import { ApiError, request, type PaginatedResult, type ToolTestRunResult } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
 interface ToolRow {
@@ -31,6 +32,8 @@ interface ToolRow {
   input_schema_json: Record<string, unknown>;
   execution_config_json: Record<string, unknown>;
   default_requires_approval: boolean;
+  allow_auto_match: boolean;
+  tags_json: string[];
   timeout_seconds: number;
   is_enabled: boolean;
   is_builtin: boolean;
@@ -72,6 +75,53 @@ const DEFAULT_TOOL_SCHEMA_TEXT = JSON.stringify(
   2,
 );
 
+const DEFAULT_PYTHON_SCRIPT = `import json
+import sys
+
+# Y-Point 会将模型传入的参数以 JSON 形式写入 stdin
+raw = sys.stdin.read().strip()
+args = json.loads(raw) if raw else {}
+
+query = args.get("query", "")
+result = {
+    "ok": True,
+    "echo": query,
+    "length": len(str(query)),
+}
+print(json.dumps(result, ensure_ascii=False))
+`;
+
+const DEFAULT_SHELL_SCRIPT = `#!/usr/bin/env bash
+set -euo pipefail
+
+# Y-Point 会将参数 JSON 通过 stdin 传入，且可通过 YP_ARGS_FILE 读取
+payload="$(cat)"
+echo "received: \${payload}"
+`;
+
+function renderExecTypeTag(executionType: string, isBuiltin: boolean) {
+  if (isBuiltin) return <Tag style={{ marginInlineEnd: 0 }}>内置</Tag>;
+  if (executionType === "python_script") {
+    return (
+      <Tag color="green" style={{ marginInlineEnd: 0 }}>
+        Python
+      </Tag>
+    );
+  }
+  if (executionType === "shell_script") {
+    return (
+      <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+        Shell
+      </Tag>
+    );
+  }
+  return (
+    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+      HTTP
+    </Tag>
+  );
+}
+
 export default function ToolsResourcesPage() {
   const { message } = AntdApp.useApp();
   const [tools, setTools] = useState<ToolRow[]>([]);
@@ -88,6 +138,14 @@ export default function ToolsResourcesPage() {
   const [editingTool, setEditingTool] = useState<ToolRow | null>(null);
   const [savingTool, setSavingTool] = useState(false);
   const [toolForm] = Form.useForm();
+  const watchedExecType = (Form.useWatch("execution_type", toolForm) as string | undefined) || "http_webhook";
+  const watchedSandboxMode = (Form.useWatch("sandbox_mode", toolForm) as string | undefined) || "";
+  const scriptFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [testToolTarget, setTestToolTarget] = useState<ToolRow | null>(null);
+  const [testArgsText, setTestArgsText] = useState('{\n  "query": "hello"\n}');
+  const [testingTool, setTestingTool] = useState(false);
+  const [testToolResult, setTestToolResult] = useState<ToolTestRunResult | null>(null);
 
   const [mcpOpen, setMcpOpen] = useState(false);
   const [editingMcp, setEditingMcp] = useState<McpRow | null>(null);
@@ -119,18 +177,25 @@ export default function ToolsResourcesPage() {
     void loadAll();
   }, [loadAll]);
 
-  // --- 自定义 HTTP Tool ---
+  // --- 自定义 Tool（HTTP / Python 脚本 / Shell 脚本） ---
   const openCreateToolModal = () => {
     setEditingTool(null);
     toolForm.resetFields();
     toolForm.setFieldsValue({
+      execution_type: "http_webhook",
       http_method: "GET",
       risk_level: "read_only",
       default_requires_approval: false,
+      allow_auto_match: true,
+      tags_json: [],
       timeout_seconds: 30,
       is_enabled: true,
       input_schema_text: DEFAULT_TOOL_SCHEMA_TEXT,
       headers_text: "{}",
+      script_content: DEFAULT_PYTHON_SCRIPT,
+      sandbox_mode: "",
+      sandbox_image: "",
+      allowed_env_text: "{}",
     });
     setToolOpen(true);
   };
@@ -140,25 +205,78 @@ export default function ToolsResourcesPage() {
     const cfg = row.execution_config_json || {};
     toolForm.resetFields();
     toolForm.setFieldsValue({
+      execution_type: row.execution_type || "http_webhook",
       name: row.name,
       code: row.code,
       description: row.description,
+      tags_json: row.tags_json || [],
       http_url: String(cfg.url || ""),
       http_method: String(cfg.method || "POST").toUpperCase(),
       headers_text: JSON.stringify(cfg.headers || {}, null, 2),
+      script_content: String(cfg.script_content || ""),
+      sandbox_mode: String(cfg.sandbox_mode || ""),
+      sandbox_image: String(cfg.sandbox_image || ""),
+      allowed_env_text: JSON.stringify(cfg.allowed_env || {}, null, 2),
       input_schema_text: JSON.stringify(row.input_schema_json || { type: "object", properties: {} }, null, 2),
       risk_level: row.risk_level,
       default_requires_approval: Boolean(row.default_requires_approval),
+      allow_auto_match: row.allow_auto_match ?? true,
       timeout_seconds: row.timeout_seconds ?? 30,
       is_enabled: row.is_enabled,
     });
     setToolOpen(true);
   };
 
+  const handleExecTypeChange = (nextType: string) => {
+    toolForm.setFieldValue("execution_type", nextType);
+    if (!editingTool) {
+      if (nextType === "python_script" || nextType === "shell_script") {
+        toolForm.setFieldsValue({
+          risk_level: "external_side_effect",
+          default_requires_approval: true,
+        });
+        const currentScript = String(toolForm.getFieldValue("script_content") || "").trim();
+        if (!currentScript || currentScript === DEFAULT_PYTHON_SCRIPT.trim() || currentScript === DEFAULT_SHELL_SCRIPT.trim()) {
+          toolForm.setFieldValue("script_content", nextType === "python_script" ? DEFAULT_PYTHON_SCRIPT : DEFAULT_SHELL_SCRIPT);
+        }
+      } else {
+        toolForm.setFieldsValue({
+          risk_level: "read_only",
+          default_requires_approval: false,
+        });
+      }
+    }
+  };
+
+  const handleImportScriptFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 128 * 1024) {
+      message.error("脚本文件不能超过 128 KB");
+      return;
+    }
+    const text = await file.text();
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".py")) {
+      toolForm.setFieldValue("execution_type", "python_script");
+    } else if (lower.endsWith(".sh")) {
+      toolForm.setFieldValue("execution_type", "shell_script");
+    }
+    toolForm.setFieldValue("script_content", text);
+    if (!editingTool && !toolForm.getFieldValue("code")) {
+      const stem = file.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_]+/g, "_").toLowerCase();
+      if (stem) toolForm.setFieldValue("code", stem);
+    }
+    message.success(`已导入脚本：${file.name}`);
+  };
+
   const handleSaveTool = async () => {
     const values = await toolForm.validateFields();
+    const execType = String(values.execution_type || "http_webhook");
+    const isScript = execType === "python_script" || execType === "shell_script";
+
     let parsedSchema: Record<string, unknown> = { type: "object", properties: {} };
-    let parsedHeaders: Record<string, unknown> = {};
     try {
       const rawSchema = String(values.input_schema_text || "").trim();
       if (rawSchema) parsedSchema = JSON.parse(rawSchema) as Record<string, unknown>;
@@ -166,12 +284,44 @@ export default function ToolsResourcesPage() {
       message.error("参数 JSON Schema 格式不正确");
       return;
     }
-    try {
-      const rawHeaders = String(values.headers_text || "").trim();
-      if (rawHeaders) parsedHeaders = JSON.parse(rawHeaders) as Record<string, unknown>;
-    } catch {
-      message.error("自定义请求头 JSON 格式不正确");
-      return;
+
+    let executionConfig: Record<string, unknown> = {};
+    if (isScript) {
+      const scriptContent = String(values.script_content || "");
+      if (!scriptContent.trim()) {
+        message.error("请输入脚本源码内容");
+        return;
+      }
+      let parsedEnv: Record<string, unknown> = {};
+      try {
+        const rawEnv = String(values.allowed_env_text || "").trim();
+        if (rawEnv) parsedEnv = JSON.parse(rawEnv) as Record<string, unknown>;
+      } catch {
+        message.error("白名单环境变量 JSON 格式不正确");
+        return;
+      }
+      executionConfig = {
+        script_content: scriptContent,
+        allowed_env: parsedEnv,
+      };
+      const sbMode = String(values.sandbox_mode || "").trim();
+      if (sbMode) executionConfig.sandbox_mode = sbMode;
+      const sbImage = String(values.sandbox_image || "").trim();
+      if (sbImage) executionConfig.sandbox_image = sbImage;
+    } else {
+      let parsedHeaders: Record<string, unknown> = {};
+      try {
+        const rawHeaders = String(values.headers_text || "").trim();
+        if (rawHeaders) parsedHeaders = JSON.parse(rawHeaders) as Record<string, unknown>;
+      } catch {
+        message.error("自定义请求头 JSON 格式不正确");
+        return;
+      }
+      executionConfig = {
+        url: String(values.http_url || "").trim(),
+        method: values.http_method || "POST",
+        headers: parsedHeaders,
+      };
     }
 
     setSavingTool(true);
@@ -179,14 +329,13 @@ export default function ToolsResourcesPage() {
       const common = {
         name: String(values.name || "").trim(),
         description: String(values.description || "").trim(),
+        execution_type: execType,
         risk_level: values.risk_level,
         default_requires_approval: Boolean(values.default_requires_approval),
+        allow_auto_match: Boolean(values.allow_auto_match),
+        tags_json: Array.isArray(values.tags_json) ? values.tags_json : [],
         input_schema_json: parsedSchema,
-        execution_config_json: {
-          url: String(values.http_url || "").trim(),
-          method: values.http_method || "POST",
-          headers: parsedHeaders,
-        },
+        execution_config_json: executionConfig,
         timeout_seconds: values.timeout_seconds ?? 30,
         is_enabled: Boolean(values.is_enabled),
       };
@@ -203,10 +352,9 @@ export default function ToolsResourcesPage() {
             ...common,
             code: String(values.code || "").trim(),
             source_type: "custom_tool",
-            execution_type: "http_webhook",
           }),
         });
-        message.success("已新增自定义 HTTP 工具");
+        message.success("已新增自定义工具");
       }
       setToolOpen(false);
       setEditingTool(null);
@@ -215,6 +363,44 @@ export default function ToolsResourcesPage() {
       message.error(err instanceof ApiError ? err.message : "保存工具失败");
     } finally {
       setSavingTool(false);
+    }
+  };
+
+  const openTestToolModal = (row: ToolRow) => {
+    setTestToolTarget(row);
+    setTestToolResult(null);
+    const props = (row.input_schema_json?.properties || {}) as Record<string, { type?: string }>;
+    const sample: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(props)) {
+      if (v?.type === "number" || v?.type === "integer") sample[k] = 1;
+      else if (v?.type === "boolean") sample[k] = true;
+      else sample[k] = "test";
+    }
+    setTestArgsText(JSON.stringify(sample, null, 2));
+  };
+
+  const handleRunToolTest = async () => {
+    if (!testToolTarget) return;
+    let parsedArgs: Record<string, unknown> = {};
+    try {
+      const raw = testArgsText.trim();
+      if (raw) parsedArgs = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      message.error("试运行参数必须为合法 JSON 对象");
+      return;
+    }
+    setTestingTool(true);
+    setTestToolResult(null);
+    try {
+      const res = await request<ToolTestRunResult>(`/api/v1/tools/${testToolTarget.tool_uid}/test`, {
+        method: "POST",
+        body: JSON.stringify({ arguments: parsedArgs }),
+      });
+      setTestToolResult(res);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "试运行失败");
+    } finally {
+      setTestingTool(false);
     }
   };
 
@@ -360,11 +546,11 @@ export default function ToolsResourcesPage() {
         <div className="yp-page-header">
           <div>
             <h1 className="yp-page-title">工具与 MCP</h1>
-            <p className="yp-page-subtitle">集中管理平台外部 MCP Server 连接器与自定义 HTTP Tools。</p>
+            <p className="yp-page-subtitle">集中管理平台外部 MCP Server 连接器与自定义工具（HTTP / Python / Shell 脚本）。</p>
           </div>
           <Space wrap>
             <Button icon={<Plus size={14} />} onClick={openCreateToolModal}>
-              新增 HTTP 工具
+              新增自定义工具
             </Button>
             <Button type="primary" icon={<Plus size={14} />} onClick={openCreateMcpModal}>
               注册 MCP Server
@@ -509,10 +695,19 @@ export default function ToolsResourcesPage() {
                         dataIndex: "name",
                         render: (_v, r) => (
                           <div>
-                            <Space size={6}>
+                            <Space size={6} wrap>
                               <span style={{ fontWeight: 500 }}>{r.name}</span>
-                              {r.is_builtin ? <Tag>内置</Tag> : <Tag color="blue">HTTP</Tag>}
-                              {r.default_requires_approval || r.risk_level === "write_destructive" || r.risk_level === "external_side_effect" ? (
+                              {renderExecTypeTag(r.execution_type, r.is_builtin)}
+                              {!r.is_builtin ? (
+                                r.allow_auto_match ? (
+                                  <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                                    自动匹配
+                                  </Tag>
+                                ) : (
+                                  <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
+                                )
+                              ) : null}
+                              {r.default_requires_approval ? (
                                 <Tag color="orange" style={{ marginInlineEnd: 0 }}>
                                   需审批
                                 </Tag>
@@ -520,12 +715,13 @@ export default function ToolsResourcesPage() {
                             </Space>
                             <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
                               {r.code}
+                              {r.tags_json?.length ? ` · ${r.tags_json.join(", ")}` : ""}
                             </div>
                           </div>
                         ),
                       },
                       { title: "用途说明", dataIndex: "description" },
-                      { title: "风险等级", dataIndex: "risk_level", width: 110, render: (v: string) => <Tag>{v}</Tag> },
+                      { title: "风险等级", dataIndex: "risk_level", width: 130, render: (v: string) => <Tag>{v}</Tag> },
                       {
                         title: "状态",
                         dataIndex: "is_enabled",
@@ -535,12 +731,15 @@ export default function ToolsResourcesPage() {
                       {
                         title: "操作",
                         key: "actions",
-                        width: 160,
+                        width: 220,
                         render: (_v, r) =>
                           r.is_builtin ? (
                             <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>系统内置</span>
                           ) : (
-                            <Space size={6}>
+                            <Space size={6} wrap>
+                              <Button size="small" icon={<Play size={13} />} onClick={() => openTestToolModal(r)}>
+                                试运行
+                              </Button>
                               <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditToolModal(r)}>
                                 编辑
                               </Button>
@@ -652,7 +851,7 @@ export default function ToolsResourcesPage() {
         </Modal>
 
         <Modal
-          title={editingTool ? "编辑自定义 HTTP 工具" : "新增自定义 HTTP 工具"}
+          title={editingTool ? "编辑自定义工具" : "新增自定义工具"}
           open={toolOpen}
           confirmLoading={savingTool}
           onOk={handleSaveTool}
@@ -660,23 +859,44 @@ export default function ToolsResourcesPage() {
             setToolOpen(false);
             setEditingTool(null);
           }}
-          width={620}
+          width={680}
         >
+          <input
+            ref={scriptFileInputRef}
+            type="file"
+            accept=".py,.sh,.txt"
+            style={{ display: "none" }}
+            onChange={(e) => void handleImportScriptFile(e)}
+          />
           <Form form={toolForm} layout="vertical">
-            <Form.Item label="工具名称" name="name" rules={[{ required: true, message: "请输入工具名称" }]}>
-              <Input placeholder="例如：查询内部工单" />
+            <Form.Item label="执行类型" name="execution_type">
+              <Segmented
+                block
+                value={watchedExecType}
+                onChange={(val) => handleExecTypeChange(String(val))}
+                options={[
+                  { value: "http_webhook", label: "HTTP Webhook" },
+                  { value: "python_script", label: "Python 脚本 (.py)" },
+                  { value: "shell_script", label: "Shell 脚本 (.sh)" },
+                ]}
+              />
             </Form.Item>
-            <Form.Item label="唯一编码（供模型调用的函数名）" name="code" rules={[{ required: !editingTool, message: "请输入唯一编码" }]}>
-              <Input placeholder="例如：query_internal_ticket" disabled={Boolean(editingTool)} />
+            <Space size={12} style={{ width: "100%", display: "flex" }} align="start">
+              <Form.Item label="工具名称" name="name" rules={[{ required: true, message: "请输入工具名称" }]} style={{ flex: 1 }}>
+                <Input placeholder="例如：日志关键字统计" />
+              </Form.Item>
+              <Form.Item label="唯一编码（模型调用函数名）" name="code" rules={[{ required: !editingTool, message: "请输入唯一编码" }]} style={{ flex: 1 }}>
+                <Input placeholder="例如：count_log_errors" disabled={Boolean(editingTool)} />
+              </Form.Item>
+            </Space>
+            <Form.Item label="用途说明（影响对话自动匹配与模型决策）" name="description" rules={[{ required: true, message: "请描述工具用途供模型判断何时调用" }]}>
+              <Input.TextArea rows={2} placeholder="例如：对传入日志片段按级别统计错误次数并返回 JSON 摘要" />
             </Form.Item>
-            <Form.Item label="用途说明" name="description" rules={[{ required: true, message: "请描述工具用途供模型判断何时调用" }]}>
-              <Input.TextArea rows={2} placeholder="例如：按关键词或工单号查询内部运维工单详情" />
+            <Form.Item label="触发标签（可选，用于增强 Layer 1 自动匹配）" name="tags_json">
+              <Select mode="tags" placeholder="输入关键词后回车，例如：日志、统计、运维" tokenSeparators={[",", "，"]} />
             </Form.Item>
             <Space size={12} style={{ width: "100%" }} wrap>
-              <Form.Item label="HTTP 方法" name="http_method" style={{ width: 120 }}>
-                <Select options={["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => ({ value: m, label: m }))} />
-              </Form.Item>
-              <Form.Item label="风险等级" name="risk_level" style={{ width: 170 }}>
+              <Form.Item label="风险等级" name="risk_level" style={{ width: 185 }}>
                 <Select
                   options={[
                     { value: "read_only", label: "只读 (read_only)" },
@@ -687,13 +907,21 @@ export default function ToolsResourcesPage() {
                 />
               </Form.Item>
               <Form.Item label="超时秒数" name="timeout_seconds">
-                <InputNumber min={1} max={300} style={{ width: 110 }} />
+                <InputNumber min={1} max={300} style={{ width: 96 }} />
+              </Form.Item>
+              <Form.Item
+                label="允许对话自动匹配"
+                name="allow_auto_match"
+                valuePropName="checked"
+                tooltip="开启后对话将按用户消息自动召回该工具进入候选池；关闭则仅手动勾选或 Agent 绑定时生效"
+              >
+                <Switch />
               </Form.Item>
               <Form.Item
                 label="默认需人工审批"
                 name="default_requires_approval"
                 valuePropName="checked"
-                tooltip="开启后（或风险等级为副作用/高危且 Agent 审批策略为风险审批时），调用前会暂停等待用户确认"
+                tooltip="开启后，在 Agent 审批策略为「按工具配置/风险审批」时，调用前会暂停等待用户确认；关闭则免审批直接执行"
               >
                 <Switch />
               </Form.Item>
@@ -701,16 +929,162 @@ export default function ToolsResourcesPage() {
                 <Switch />
               </Form.Item>
             </Space>
-            <Form.Item label="请求 URL（支持 {param} 占位符）" name="http_url" rules={[{ required: true, message: "请输入 http/https URL" }]}>
-              <Input placeholder="https://api.example.com/tickets?q={query}" />
-            </Form.Item>
-            <Form.Item label="参数 JSON Schema" name="input_schema_text">
+
+            {watchedExecType === "http_webhook" ? (
+              <>
+                <Space size={12} style={{ width: "100%", display: "flex" }} align="start">
+                  <Form.Item label="HTTP 方法" name="http_method" style={{ width: 120 }}>
+                    <Select options={["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => ({ value: m, label: m }))} />
+                  </Form.Item>
+                  <Form.Item label="请求 URL（支持 {param} 占位符）" name="http_url" rules={[{ required: true, message: "请输入 http/https URL" }]} style={{ flex: 1 }}>
+                    <Input placeholder="https://api.example.com/tickets?q={query}" />
+                  </Form.Item>
+                </Space>
+                <Form.Item label="静态请求头（JSON，可选）" name="headers_text">
+                  <Input.TextArea rows={2} className="yp-mono" style={{ fontSize: 12 }} />
+                </Form.Item>
+              </>
+            ) : (
+              <>
+                <Form.Item
+                  label={
+                    <Space size={8}>
+                      <span>{watchedExecType === "python_script" ? "Python 脚本源码 (.py)" : "Shell 脚本源码 (.sh)"}</span>
+                      <Button size="small" icon={<Upload size={12} />} onClick={() => scriptFileInputRef.current?.click()}>
+                        导入本地脚本
+                      </Button>
+                    </Space>
+                  }
+                  name="script_content"
+                  rules={[{ required: true, message: "请输入脚本内容" }]}
+                  extra="运行时参数以 JSON 写入 stdin（并可通过环境变量 YP_ARGS_FILE 读取文件路径），标准输出将作为工具返回值交给模型。"
+                >
+                  <Input.TextArea rows={10} className="yp-mono" style={{ fontSize: 12 }} spellCheck={false} />
+                </Form.Item>
+                <Space size={12} style={{ width: "100%", display: "flex" }} align="start">
+                  <Form.Item label="沙箱后端" name="sandbox_mode" style={{ width: 200 }}>
+                    <Select
+                      options={[
+                        { value: "", label: "跟随全局配置（默认）" },
+                        { value: "subprocess", label: "本地隔离进程 (subprocess)" },
+                        { value: "opensandbox", label: "OpenSandbox 容器池" },
+                      ]}
+                    />
+                  </Form.Item>
+                  {watchedSandboxMode === "opensandbox" ? (
+                    <Form.Item label="容器镜像（可选）" name="sandbox_image" style={{ flex: 1 }}>
+                      <Input placeholder="留空使用默认 python:3.12-slim" />
+                    </Form.Item>
+                  ) : null}
+                </Space>
+                <Form.Item label="白名单环境变量（JSON，可选；系统敏感 Key 自动剥离）" name="allowed_env_text">
+                  <Input.TextArea rows={2} className="yp-mono" style={{ fontSize: 12 }} />
+                </Form.Item>
+              </>
+            )}
+
+            <Form.Item label="参数 JSON Schema（描述模型传参结构）" name="input_schema_text">
               <Input.TextArea rows={5} className="yp-mono" style={{ fontSize: 12 }} />
             </Form.Item>
-            <Form.Item label="静态请求头（JSON，可选）" name="headers_text">
-              <Input.TextArea rows={2} className="yp-mono" style={{ fontSize: 12 }} />
-            </Form.Item>
           </Form>
+        </Modal>
+
+        <Modal
+          title={testToolTarget ? `在线试运行 · ${testToolTarget.name} (${testToolTarget.code})` : "在线试运行"}
+          open={Boolean(testToolTarget)}
+          confirmLoading={testingTool}
+          okText="执行试运行"
+          cancelText="关闭"
+          onOk={handleRunToolTest}
+          onCancel={() => {
+            setTestToolTarget(null);
+            setTestToolResult(null);
+          }}
+          width={640}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div>
+              <div style={{ fontSize: 12, color: "var(--yp-color-text-secondary)", marginBottom: 6 }}>输入参数（JSON 对象）</div>
+              <Input.TextArea
+                rows={4}
+                className="yp-mono"
+                style={{ fontSize: 12 }}
+                value={testArgsText}
+                onChange={(e) => setTestArgsText(e.target.value)}
+                spellCheck={false}
+              />
+            </div>
+            {testToolResult ? (
+              <div
+                style={{
+                  border: "1px solid var(--yp-color-border)",
+                  borderRadius: "var(--yp-radius-md)",
+                  padding: 12,
+                  background: "var(--yp-color-surface-muted)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <Space size={8} wrap>
+                  <Tag color={testToolResult.ok ? "green" : "red"} style={{ marginInlineEnd: 0 }}>
+                    {testToolResult.ok ? "执行成功" : "执行失败"}
+                  </Tag>
+                  <Tag style={{ marginInlineEnd: 0 }}>sandbox: {testToolResult.sandbox_mode}</Tag>
+                  <Tag style={{ marginInlineEnd: 0 }}>exit: {testToolResult.exit_code ?? "-"}</Tag>
+                  <Tag style={{ marginInlineEnd: 0 }}>{testToolResult.duration_ms} ms</Tag>
+                  {testToolResult.timed_out ? <Tag color="orange">已超时终止</Tag> : null}
+                  {testToolResult.truncated ? <Tag color="gold">输出已截断</Tag> : null}
+                </Space>
+                {testToolResult.error_message ? (
+                  <div style={{ fontSize: 12, color: "var(--yp-color-danger)" }}>{testToolResult.error_message}</div>
+                ) : null}
+                <div>
+                  <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginBottom: 4 }}>stdout</div>
+                  <pre
+                    className="yp-mono"
+                    style={{
+                      margin: 0,
+                      padding: 10,
+                      borderRadius: "var(--yp-radius-sm)",
+                      background: "var(--yp-color-surface)",
+                      border: "1px solid var(--yp-color-border)",
+                      fontSize: 12,
+                      maxHeight: 220,
+                      overflow: "auto",
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    {testToolResult.stdout || "(空)"}
+                  </pre>
+                </div>
+                {testToolResult.stderr ? (
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginBottom: 4 }}>stderr</div>
+                    <pre
+                      className="yp-mono"
+                      style={{
+                        margin: 0,
+                        padding: 10,
+                        borderRadius: "var(--yp-radius-sm)",
+                        background: "var(--yp-color-surface)",
+                        border: "1px solid var(--yp-color-border)",
+                        fontSize: 12,
+                        maxHeight: 160,
+                        overflow: "auto",
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        color: "var(--yp-color-danger)",
+                      }}
+                    >
+                      {testToolResult.stderr}
+                    </pre>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
         </Modal>
 
         <Modal

@@ -44,6 +44,7 @@ class AgUiForwardedPropsIn(BaseModel):
     extra_skill_uids: list[str] = Field(default_factory=list, description="本轮临时挂载的技能 UID 列表", examples=[[]])
     extra_mcp_uids: list[str] = Field(default_factory=list, description="本轮临时挂载的 MCP Server UID 列表", examples=[[]])
     extra_kb_uids: list[str] = Field(default_factory=list, description="本轮临时挂载的知识库 UID 列表", examples=[[]])
+    extra_tool_uids: list[str] = Field(default_factory=list, description="本轮临时挂载的自定义工具 UID 列表", examples=[[]])
     attachment_uids: list[str] = Field(default_factory=list, description="本轮附带的附件或图片 UID 列表", examples=[[]])
 
 

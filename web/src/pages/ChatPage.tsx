@@ -96,6 +96,7 @@ import {
   type SessionItem,
   type SessionMessageItem,
   type SkillSummaryItem,
+  type ToolSummaryItem,
   type TurnUsageMetrics,
   type UploadedAttachment,
 } from "../api";
@@ -1204,6 +1205,7 @@ export default function ChatPage() {
   const [skills, setSkills] = useState<SkillSummaryItem[]>([]);
   const [mcpServers, setMcpServers] = useState<McpSummaryItem[]>([]);
   const [kbs, setKbs] = useState<KbSummaryItem[]>([]);
+  const [customTools, setCustomTools] = useState<ToolSummaryItem[]>([]);
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [sessionsPage, setSessionsPage] = useState(1);
   const [sessionsHasMore, setSessionsHasMore] = useState(false);
@@ -1280,13 +1282,14 @@ export default function ChatPage() {
 
   // Composer "+" 扩展与真实附件上传状态
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
-  const [plusSubTab, setPlusSubTab] = useState<"skills" | "mcp" | "kb" | null>(null);
+  const [plusSubTab, setPlusSubTab] = useState<"skills" | "mcp" | "kb" | "tools" | null>(null);
   const [uploadedAttachments, setUploadedAttachments] = useState<UploadedAttachment[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [selectedSkillUids, setSelectedSkillUids] = useState<string[]>([]);
   const [selectedMcpUids, setSelectedMcpUids] = useState<string[]>([]);
   const [selectedKbUids, setSelectedKbUids] = useState<string[]>([]);
+  const [selectedToolUids, setSelectedToolUids] = useState<string[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<ComponentRef<typeof Input.TextArea> | null>(null);
@@ -1478,8 +1481,11 @@ export default function ChatPage() {
       request<PaginatedResult<KbSummaryItem>>("/api/v1/knowledge-bases?page=1&page_size=100")
         .then((r) => r.items)
         .catch(() => [] as KbSummaryItem[]),
+      request<PaginatedResult<ToolSummaryItem>>("/api/v1/tools?page=1&page_size=100")
+        .then((r) => r.items)
+        .catch(() => [] as ToolSummaryItem[]),
     ])
-      .then(async ([agentList, sessList, modelList, skillList, mcpList, kbList]) => {
+      .then(async ([agentList, sessList, modelList, skillList, mcpList, kbList, toolList]) => {
         if (!active) {
           return;
         }
@@ -1488,6 +1494,7 @@ export default function ChatPage() {
         setSkills(skillList.filter((s) => s.is_enabled));
         setMcpServers(mcpList.filter((m) => m.is_enabled));
         setKbs(kbList.filter((k) => k.is_enabled));
+        setCustomTools(toolList.filter((t) => t.is_enabled && !t.is_builtin));
 
         const defAgent = agentList.find((a) => a.is_default) || agentList[0];
         if (defAgent) {
@@ -1751,6 +1758,7 @@ export default function ChatPage() {
             extra_skill_uids: selectedSkillUids,
             extra_mcp_uids: selectedMcpUids,
             extra_kb_uids: selectedKbUids,
+            extra_tool_uids: selectedToolUids,
             attachment_uids: attachedForTurn.map((a) => a.attachment_uid),
           },
         },
@@ -2066,7 +2074,8 @@ export default function ChatPage() {
     uploadingFiles ||
     selectedSkillUids.length > 0 ||
     selectedMcpUids.length > 0 ||
-    selectedKbUids.length > 0;
+    selectedKbUids.length > 0 ||
+    selectedToolUids.length > 0;
 
   const plusPopoverContent = (
     <div className="yp-plus-menu">
@@ -2158,6 +2167,24 @@ export default function ChatPage() {
           </Space>
           <ChevronRight size={14} />
         </button>
+
+        <button
+          type="button"
+          className={`yp-plus-menu-item${plusSubTab === "tools" ? " active" : ""}`}
+          onMouseEnter={() => setPlusSubTab("tools")}
+          onClick={() => setPlusSubTab((cur) => (cur === "tools" ? null : "tools"))}
+        >
+          <Space size={10}>
+            <Wrench size={15} />
+            <div>
+              <div className="yp-plus-menu-title">自定义工具 Tools</div>
+              <div className="yp-plus-menu-desc">
+                {selectedToolUids.length ? `已选 ${selectedToolUids.length} 项` : `可选 ${customTools.length} 个脚本 / HTTP 工具`}
+              </div>
+            </div>
+          </Space>
+          <ChevronRight size={14} />
+        </button>
       </div>
 
       {plusSubTab ? (
@@ -2206,7 +2233,7 @@ export default function ChatPage() {
                 )}
               </div>
             </>
-          ) : (
+          ) : plusSubTab === "kb" ? (
             <>
               <div className="yp-plus-side-title">
                 <span>知识库 RAG</span>
@@ -2223,6 +2250,33 @@ export default function ChatPage() {
                       onChange={() => toggleSelection(selectedKbUids, k.kb_uid, setSelectedKbUids)}
                     >
                       <span style={{ fontSize: 12 }}>{k.name}</span>
+                    </Checkbox>
+                  ))
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="yp-plus-side-title">
+                <span>自定义工具 Tools</span>
+                <span className="yp-mono">{selectedToolUids.length}/{customTools.length}</span>
+              </div>
+              <div className="yp-plus-side-list">
+                {customTools.length === 0 ? (
+                  <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>暂无已启用自定义工具</span>
+                ) : (
+                  customTools.map((t) => (
+                    <Checkbox
+                      key={t.tool_uid}
+                      checked={selectedToolUids.includes(t.tool_uid)}
+                      onChange={() => toggleSelection(selectedToolUids, t.tool_uid, setSelectedToolUids)}
+                    >
+                      <span style={{ fontSize: 12 }}>
+                        {t.name}{" "}
+                        <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                          [{t.execution_type === "python_script" ? "py" : t.execution_type === "shell_script" ? "sh" : "http"}]
+                        </span>
+                      </span>
                     </Checkbox>
                   ))
                 )}
@@ -3025,6 +3079,23 @@ export default function ChatPage() {
                     </span>
                   );
                 })}
+                {selectedToolUids.map((uid) => {
+                  const tool = customTools.find((x) => x.tool_uid === uid);
+                  return (
+                    <span key={uid} className="yp-composer-chip">
+                      <Wrench size={12} />
+                      <span>工具 · {tool?.name || uid}</span>
+                      <button
+                        type="button"
+                        className="yp-composer-chip-close"
+                        aria-label="移除"
+                        onClick={() => toggleSelection(selectedToolUids, uid, setSelectedToolUids)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
               </div>
             ) : null}
 
@@ -3335,6 +3406,61 @@ export default function ChatPage() {
                               <Tag style={{ marginInlineEnd: 0 }}>
                                 {item.load_mode === "always_inject" ? "常驻" : "按需"}
                               </Tag>
+                            </Space>
+                            {item.match_reasons?.length ? (
+                              <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                {item.match_reasons.join(" · ")}
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {item.code}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
+
+              {inspectorTree.tool_routing ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    自定义工具路由（必选 {inspectorTree.tool_routing.pinned_count} · 自动匹配{" "}
+                    {inspectorTree.tool_routing.auto_matched_count} · 跳过 {inspectorTree.tool_routing.skipped?.length || 0}）
+                  </div>
+                  {inspectorTree.tool_routing.selected.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      本轮未命中需要挂载的自定义工具（零额外工具开销）
+                    </div>
+                  ) : (
+                    inspectorTree.tool_routing.selected.map((item) => {
+                      const srcMap: Record<string, { label: string; color?: string }> = {
+                        pinned_user: { label: "手动勾选", color: "blue" },
+                        agent_bound: { label: "Agent 绑定", color: "purple" },
+                        auto_matched: { label: "自动匹配", color: "green" },
+                      };
+                      const meta = srcMap[item.match_source] || { label: item.match_source };
+                      const typeLabel =
+                        item.execution_type === "python_script"
+                          ? "Python"
+                          : item.execution_type === "shell_script"
+                            ? "Shell"
+                            : "HTTP";
+                      return (
+                        <div key={item.tool_uid} className="yp-inspector-run-row">
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{item.name}</span>
+                              <Tag style={{ marginInlineEnd: 0 }}>{typeLabel}</Tag>
+                              <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                {meta.label}
+                              </Tag>
+                              {item.requires_approval ? (
+                                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                                  需审批
+                                </Tag>
+                              ) : null}
                             </Space>
                             {item.match_reasons?.length ? (
                               <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>

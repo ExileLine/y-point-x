@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from loguru import logger
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_config, normalize_env
 from app.core.enums import Environment
@@ -43,9 +44,13 @@ async def _init_db() -> None:
     logger.info(">>> 数据库连接池初始化")
     await init_db()
     async with AsyncSessionLocal() as db:
-        if project_config.IS_DEV and project_config.DEV_SEED_ENABLED:
-            await seed_dev_defaults(db)
-        await ensure_default_coordinator_agent(db)
+        try:
+            if project_config.DEV_SEED_ENABLED:
+                await seed_dev_defaults(db)
+            await ensure_default_coordinator_agent(db)
+        except IntegrityError:
+            await db.rollback()
+            logger.info(">>> 检测到多 Worker 并发初始化，已跳过重复种子写入")
 
 
 async def _init_redis() -> None:

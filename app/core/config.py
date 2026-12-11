@@ -138,6 +138,14 @@ class BaseConfig(BaseSettings):
     SCHEDULER_LOCK_TTL: int = 60
     SCHEDULER_LOCK_FILE: Optional[str] = None
 
+    # 自定义脚本工具执行沙箱配置（subprocess 默认零依赖开箱即用；opensandbox 连接 OpenSandbox 控制面）
+    SCRIPT_SANDBOX_MODE: str = "subprocess"
+    OPENSANDBOX_DOMAIN: str = "127.0.0.1:8080"
+    OPENSANDBOX_API_KEY: Optional[str] = None
+    OPENSANDBOX_DEFAULT_IMAGE: str = "python:3.12-slim"
+    OPENSANDBOX_USE_SERVER_PROXY: bool = False
+    OPENSANDBOX_TIMEOUT_SECONDS: int = 120
+
     @property
     def ENV_NAME(self) -> str:
         """返回当前环境的规范名称。"""

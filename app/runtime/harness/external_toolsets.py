@@ -24,6 +24,7 @@ from app.core.security import decrypt_secret
 from app.db.session import AsyncSessionLocal
 from app.models.base import shanghai_now
 from app.models.tools.mcp_server import McpServer
+from app.runtime.harness.script_executor import execute_script_tool
 
 _DANGEROUS_STDIO_COMMANDS = {"sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell", "pwsh"}
 _URL_TEMPLATE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
@@ -110,18 +111,15 @@ def build_mcp_transport(server_cfg: dict[str, Any], headers: dict[str, str]) -> 
     )
 
 
-_RISKY_LEVELS = frozenset({"write_destructive", "external_side_effect"})
-
-
 def should_require_approval_for_http_tool(spec: dict[str, Any], approval_policy: str) -> bool:
-    """判定自定义 HTTP 工具在当前 Agent 审批策略下是否必须经过人工审批。"""
+    """判定自定义工具（HTTP / Python / Shell）在当前 Agent 审批策略下是否必须经过人工审批。"""
     if approval_policy == ApprovalPolicy.NEVER:
         return False
     if approval_policy == ApprovalPolicy.ALWAYS:
         return True
     if "effective_requires_approval" in spec and spec["effective_requires_approval"] is not None:
         return bool(spec["effective_requires_approval"])
-    return bool(spec.get("default_requires_approval")) or str(spec.get("risk_level") or "") in _RISKY_LEVELS
+    return bool(spec.get("default_requires_approval"))
 
 
 def should_require_approval_for_mcp_tool(
@@ -267,7 +265,7 @@ def build_custom_http_toolset(
     http_transport: httpx.AsyncBaseTransport | None = None,
     approval_policy: str = ApprovalPolicy.ON_RISKY_TOOLS,
 ) -> tuple[Any | None, set[str]]:
-    """将快照中启用的自定义 HTTP/Webhook 工具装配为 PydanticAI FunctionToolset（高危工具自动包装审批拦截）。"""
+    """将快照中启用的自定义工具（HTTP Webhook / Python 脚本 / Shell 脚本）装配为 PydanticAI FunctionToolset（高危工具自动包装审批拦截）。"""
     from pydantic_ai import FunctionToolset, Tool
 
     custom_tool_names: set[str] = set()
@@ -277,6 +275,92 @@ def build_custom_http_toolset(
     for spec in tool_specs or []:
         exec_type = str(spec.get("execution_type") or "")
         exec_cfg = spec.get("execution_config_json") or {}
+        tool_code = str(spec.get("code") or "").strip()
+        if not tool_code:
+            continue
+
+        if exec_type in {ToolExecutionType.PYTHON_SCRIPT, ToolExecutionType.SHELL_SCRIPT}:
+            script_content = str(exec_cfg.get("script_content") or "")
+            if not script_content.strip():
+                logger.warning(f"跳过脚本内容为空的自定义脚本工具: code={tool_code}")
+                continue
+            description = str(spec.get("description") or spec.get("name") or tool_code)
+            timeout_sec = max(int(spec.get("timeout_seconds") or exec_cfg.get("timeout_seconds") or 30), 1)
+            param_overrides = dict(spec.get("parameter_overrides") or {})
+            allowed_env = exec_cfg.get("allowed_env") if isinstance(exec_cfg.get("allowed_env"), dict) else None
+            sandbox_mode = str(exec_cfg.get("sandbox_mode") or "").strip() or None
+            sandbox_image = str(exec_cfg.get("sandbox_image") or "").strip() or None
+            json_schema = _normalize_tool_schema(spec.get("input_schema_json"))
+
+            def _make_script_handler(
+                _exec_type: str,
+                _script: str,
+                _timeout: int,
+                _overrides: dict[str, Any],
+                _allowed_env: dict[str, Any] | None,
+                _sandbox_mode: str | None,
+                _sandbox_image: str | None,
+                _tool_code: str,
+            ):
+                async def _invoke_script_tool(**kwargs: Any) -> str:
+                    merged_args = {**_overrides, **kwargs}
+                    res = await execute_script_tool(
+                        execution_type=_exec_type,
+                        script_content=_script,
+                        arguments=merged_args,
+                        timeout_seconds=_timeout,
+                        allowed_env=_allowed_env,
+                        sandbox_mode=_sandbox_mode,
+                        sandbox_image=_sandbox_image,
+                    )
+                    if res.ok:
+                        out = res.stdout
+                        if len(out) > _MAX_HTTP_TOOL_RESULT_CHARS:
+                            out = out[:_MAX_HTTP_TOOL_RESULT_CHARS] + "\n...[输出已截断]"
+                        return out or json.dumps(
+                            {"ok": True, "exit_code": 0, "duration_ms": res.duration_ms, "sandbox_mode": res.sandbox_mode},
+                            ensure_ascii=False,
+                        )
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "tool": _tool_code,
+                            "exit_code": res.exit_code,
+                            "timed_out": res.timed_out,
+                            "sandbox_mode": res.sandbox_mode,
+                            "stderr": res.stderr[:2000],
+                            "error": res.error_message,
+                        },
+                        ensure_ascii=False,
+                    )
+
+                _invoke_script_tool.__name__ = _tool_code
+                return _invoke_script_tool
+
+            script_handler = _make_script_handler(
+                exec_type,
+                script_content,
+                timeout_sec,
+                param_overrides,
+                allowed_env,
+                sandbox_mode,
+                sandbox_image,
+                tool_code,
+            )
+            tools_to_add.append(
+                Tool.from_schema(
+                    function=script_handler,
+                    name=tool_code,
+                    description=description,
+                    json_schema=json_schema,
+                    takes_ctx=False,
+                )
+            )
+            custom_tool_names.add(tool_code)
+            if should_require_approval_for_http_tool(spec, approval_policy):
+                approval_required_names.add(tool_code)
+            continue
+
         if exec_type != ToolExecutionType.HTTP_WEBHOOK:
             continue
         url_template = str(exec_cfg.get("url") or "").strip()
@@ -287,9 +371,6 @@ def build_custom_http_toolset(
             logger.warning(f"跳过非法协议自定义 HTTP 工具: code={spec.get('code')}, url={url_template}")
             continue
 
-        tool_code = str(spec.get("code") or "").strip()
-        if not tool_code:
-            continue
         description = str(spec.get("description") or spec.get("name") or tool_code)
         method = str(exec_cfg.get("method") or "POST").upper()
         if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
@@ -387,6 +468,9 @@ def build_custom_http_toolset(
             lambda _ctx, tool_def, _args: str(getattr(tool_def, "name", "")) in approval_required_names
         )
     return toolset, custom_tool_names
+
+
+build_custom_tools_toolset = build_custom_http_toolset
 
 
 async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:

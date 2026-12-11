@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRESQL_USERNAME:-ypoint}
@@ -8,6 +8,8 @@ services:
       POSTGRES_DB: ${POSTGRESQL_DATABASE:-y_point_x}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRESQL_HOST_PORT:-15432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRESQL_USERNAME:-ypoint} -d ${POSTGRESQL_DATABASE:-y_point_x}"]
       interval: 10s
@@ -44,6 +46,7 @@ services:
       redis:
         condition: service_healthy
     environment:
+      FAST_API_ENV: ${ENV:-production}
       ENV: ${ENV:-production}
       DEBUG: ${DEBUG:-False}
       DOCS_ENABLE: ${DOCS_ENABLE:-False}
@@ -67,6 +70,11 @@ services:
       RUN_PORT: 8000
       AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
       UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+      SCRIPT_SANDBOX_MODE: ${SCRIPT_SANDBOX_MODE:-subprocess}
+      OPENSANDBOX_DOMAIN: ${OPENSANDBOX_DOMAIN:-opensandbox:8080}
+      OPENSANDBOX_API_KEY: ${OPENSANDBOX_API_KEY:-}
+      OPENSANDBOX_USE_SERVER_PROXY: ${OPENSANDBOX_USE_SERVER_PROXY:-True}
+      OPENSANDBOX_DEFAULT_IMAGE: ${OPENSANDBOX_DEFAULT_IMAGE:-python:3.12-slim}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -88,6 +96,53 @@ services:
         condition: service_healthy
     ports:
       - "${FRONTEND_PORT:-8080}:80"
+
+  # 可选生产级脚本容器沙箱控制面：使用 `docker compose --profile opensandbox --env-file .env.docker up -d` 按需启用
+  opensandbox:
+    profiles: ["opensandbox"]
+    image: ${OPENSANDBOX_SERVER_IMAGE:-opensandbox/server:latest}
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      OPENSANDBOX_API_KEY: ${OPENSANDBOX_API_KEY:-}
+      OPENSANDBOX_ALLOW_INSECURE: ${OPENSANDBOX_ALLOW_INSECURE:-false}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ -z "$${OPENSANDBOX_API_KEY:-}" ] && [ "$${OPENSANDBOX_ALLOW_INSECURE:-false}" != "true" ]; then
+          echo "ERROR: OPENSANDBOX_API_KEY must be set in .env.docker when using --profile opensandbox" >&2
+          exit 1
+        fi
+        CFG="/tmp/sandbox.toml"
+        rm -f "$$CFG"
+        opensandbox-server init-config "$$CFG" --example docker
+        python3 - "$$CFG" <<'PY'
+        import os, re, sys
+        cfg_path = sys.argv[1]
+        text = open(cfg_path, encoding="utf-8").read()
+        api_key = os.environ.get("OPENSANDBOX_API_KEY", "").replace("\\", "\\\\").replace('"', '\\"')
+        text = re.sub(r'(?m)^host\s*=.*$', 'host = "0.0.0.0"', text)
+        text = re.sub(r'(?m)^port\s*=.*$', 'port = 8080', text)
+        if re.search(r'(?m)^#?\s*api_key\s*=', text):
+            text = re.sub(r'(?m)^#?\s*api_key\s*=.*$', f'api_key = "{api_key}"', text, count=1)
+        else:
+            text = text.replace("[server]", f'[server]\napi_key = "{api_key}"', 1)
+        if re.search(r'(?m)^#?\s*host_ip\s*=', text):
+            text = re.sub(r'(?m)^#?\s*host_ip\s*=.*$', 'host_ip = "host.docker.internal"', text, count=1)
+        open(cfg_path, "w", encoding="utf-8").write(text)
+        PY
+        export SANDBOX_CONFIG_PATH="$$CFG"
+        exec opensandbox-server --config "$$CFG"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
 
 volumes:
   postgres_data:

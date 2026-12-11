@@ -80,6 +80,7 @@ async def submit_or_resume_run(
     extra_skill_uids: list[str] | None = None,
     extra_mcp_uids: list[str] | None = None,
     extra_kb_uids: list[str] | None = None,
+    extra_tool_uids: list[str] | None = None,
     attachment_uids: list[str] | None = None,
 ) -> tuple[AgentRun, int]:
     """提交新 Run 或按 AG-UI resume 契约唤醒等待审批的 Run，返回 (root_run, start_after_seq)。"""
@@ -246,6 +247,7 @@ async def submit_or_resume_run(
         extra_skill_uids=extra_skill_uids,
         extra_mcp_uids=extra_mcp_uids,
         extra_kb_uids=extra_kb_uids,
+        extra_tool_uids=extra_tool_uids,
     )
     run_uid = f"run_{shortuuid.uuid()[:16]}"
 
@@ -387,6 +389,7 @@ async def get_run_tree(db: AsyncSession, user_id: int, run_uid: str) -> dict[str
         "mcp_routing": root_snapshot.get("mcp_routing"),
         "kb_routing": root_snapshot.get("kb_routing"),
         "skill_routing": root_snapshot.get("skill_routing"),
+        "tool_routing": root_snapshot.get("tool_routing"),
         "runs": [_serialize_run(r) for r in runs],
         "plan_tasks": [
             {

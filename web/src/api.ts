@@ -551,12 +551,61 @@ export interface SkillRoutingInfo {
   items: SkillRoutingItem[];
 }
 
+export interface ToolRoutingItem {
+  tool_uid: string;
+  code: string;
+  name: string;
+  execution_type: string;
+  match_source: "pinned_user" | "agent_bound" | "auto_matched" | string;
+  match_score: number;
+  match_reasons: string[];
+  requires_approval?: boolean;
+}
+
+export interface ToolRoutingInfo {
+  pinned_count: number;
+  auto_matched_count: number;
+  total_enabled: number;
+  selected: ToolRoutingItem[];
+  skipped: Array<{ tool_uid: string; code: string; name: string; reason: string }>;
+}
+
+export interface ToolSummaryItem {
+  tool_uid: string;
+  code: string;
+  name: string;
+  description: string;
+  execution_type: "http_webhook" | "python_script" | "shell_script" | string;
+  risk_level: string;
+  default_requires_approval: boolean;
+  allow_auto_match: boolean;
+  tags_json: string[];
+  is_enabled: boolean;
+  is_builtin: boolean;
+}
+
+export interface ToolTestRunResult {
+  ok: boolean;
+  tool_uid: string;
+  code: string;
+  execution_type: string;
+  sandbox_mode: string;
+  exit_code: number | null;
+  duration_ms: number;
+  timed_out: boolean;
+  truncated: boolean;
+  stdout: string;
+  stderr: string;
+  error_message: string | null;
+}
+
 export interface RunTreeDetail {
   root_run_uid: string;
   session_uid: string;
   mcp_routing?: McpRoutingInfo | null;
   kb_routing?: KbRoutingInfo | null;
   skill_routing?: SkillRoutingInfo | null;
+  tool_routing?: ToolRoutingInfo | null;
   runs: RunSummaryItem[];
   plan_tasks: PlanTaskItem[];
   tool_invocations: RunToolInvocationItem[];

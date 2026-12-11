@@ -26,6 +26,7 @@ from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
 from app.services.attachments.attachment_service import extract_document_text
+from app.services.knowledge.pgvector_store import search_chunks_pgvector, sync_chunk_vectors_pgvector
 
 _MAX_KB_DOC_BYTES = 15 * 1024 * 1024  # 15 MB
 _EN_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
@@ -364,14 +365,18 @@ async def upload_kb_document(
 
     doc_title = extract_doc_title(extracted, filename)
     last_section = ""
+    chunk_vectors: list[tuple[str, list[float]]] = []
     for idx, content in enumerate(pieces):
         vec = vectors[idx] if vectors is not None else None
         sec = extract_section_title_from_chunk(content)
         if sec:
             last_section = sec
+        chunk_uid = f"chk_{shortuuid.uuid()[:16]}"
+        if vec:
+            chunk_vectors.append((chunk_uid, vec))
         db.add(
             KbChunk(
-                chunk_uid=f"chk_{shortuuid.uuid()[:16]}",
+                chunk_uid=chunk_uid,
                 kb_uid=kb_uid,
                 doc_uid=doc_uid,
                 chunk_index=idx,
@@ -390,6 +395,8 @@ async def upload_kb_document(
         )
 
     await db.flush()
+    if chunk_vectors:
+        await sync_chunk_vectors_pgvector(db, chunk_vectors)
     await _refresh_kb_stats(db, kb)
     await db.commit()
     await db.refresh(doc)
@@ -483,15 +490,21 @@ async def reindex_knowledge_base(
         raise CustomException(status_code=502, detail="调用 Embedding 模型生成向量失败，请检查供应商连通性", custom_code=10005)
 
     dim = len(vectors[0])
+    chunk_vectors: list[tuple[str, list[float]]] = []
     for chunk, vec in zip(chunks, vectors):
         chunk.embedding_json = vec
         chunk.embedding_dim = len(vec)
+        if vec:
+            chunk_vectors.append((chunk.chunk_uid, vec))
 
     await db.execute(
         update(KbDocument)
         .where(KbDocument.kb_uid == kb_uid, KbDocument.is_deleted == 0)
         .values(embedding_model_uid=kb.embedding_model_uid, error_message=None, state="ready")
     )
+    await db.flush()
+    if chunk_vectors:
+        await sync_chunk_vectors_pgvector(db, chunk_vectors)
     await db.commit()
     return {
         "kb_uid": kb_uid,
@@ -561,6 +574,7 @@ async def retrieve_from_knowledge_bases(
             "retrieval_mode": default_mode,
             "used_embedding": False,
             "used_vector": False,
+            "vector_engine": "none",
             "warning": None,
             "hits": [],
         }
@@ -580,6 +594,7 @@ async def retrieve_from_knowledge_bases(
             "retrieval_mode": default_mode,
             "used_embedding": False,
             "used_vector": False,
+            "vector_engine": "none",
             "warning": None,
             "hits": [],
         }
@@ -610,6 +625,7 @@ async def retrieve_from_knowledge_bases(
             "retrieval_mode": default_mode,
             "used_embedding": False,
             "used_vector": False,
+            "vector_engine": "none",
             "warning": None,
             "hits": [],
         }
@@ -664,13 +680,40 @@ async def retrieve_from_knowledge_bases(
         fallback_doc_title[d_uid] = resolved_title or extract_doc_title("", fname)
 
     used_embedding = bool(query_vectors_by_model)
+    pg_scores_by_chunk: dict[str, float] = {}
+    used_pgvector = False
+    if query_vectors_by_model:
+        kbs_by_model: dict[str, list[str]] = {}
+        for kb_uid_item, kb_obj in kb_map.items():
+            if kb_obj.embedding_model_uid and kb_obj.embedding_model_uid in query_vectors_by_model:
+                kbs_by_model.setdefault(kb_obj.embedding_model_uid, []).append(kb_uid_item)
+        for mdl_uid, q_vec in query_vectors_by_model.items():
+            target_kbs = kbs_by_model.get(mdl_uid) or []
+            if not target_kbs:
+                continue
+            pg_res = await search_chunks_pgvector(
+                db,
+                kb_uids=target_kbs,
+                query_vec=q_vec,
+                top_k=max(int(top_k) * 6, 40),
+            )
+            if pg_res is not None:
+                used_pgvector = True
+                pg_scores_by_chunk.update(pg_res)
+
+    vector_engine = "pgvector" if used_pgvector else ("python_cosine" if used_embedding else "none")
     scored: list[dict[str, Any]] = []
     for idx, chunk in enumerate(chunks):
         kb_obj = kb_map[chunk.kb_uid]
         doc_obj = doc_map.get(chunk.doc_uid)
         kw_score = bm25_scores[idx]
         q_vec = query_vectors_by_model.get(kb_obj.embedding_model_uid or "")
-        sem_score = _cosine_similarity(q_vec, chunk.embedding_json) if (q_vec and chunk.embedding_json) else 0.0
+        if used_pgvector and q_vec and chunk.embedding_json:
+            sem_score = pg_scores_by_chunk.get(chunk.chunk_uid, 0.0)
+        elif q_vec and chunk.embedding_json:
+            sem_score = _cosine_similarity(q_vec, chunk.embedding_json)
+        else:
+            sem_score = 0.0
 
         if effective_mode == KnowledgeRetrievalMode.KEYWORD or not (q_vec and chunk.embedding_json):
             final_score = kw_score
@@ -715,6 +758,7 @@ async def retrieve_from_knowledge_bases(
         "retrieval_mode": effective_mode,
         "used_embedding": used_embedding,
         "used_vector": used_embedding,
+        "vector_engine": vector_engine,
         "warning": warning_msg,
         "hits": hits,
     }

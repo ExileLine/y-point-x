@@ -34,6 +34,8 @@ class ToolExecutionType(StrEnum):
 
     PYTHON_BUILTIN = "python_builtin"
     HTTP_WEBHOOK = "http_webhook"
+    PYTHON_SCRIPT = "python_script"
+    SHELL_SCRIPT = "shell_script"
     MCP_DISCOVERED = "mcp_discovered"
     SUBAGENT_DELEGATE = "subagent_delegate"
     KB_RETRIEVAL = "kb_retrieval"

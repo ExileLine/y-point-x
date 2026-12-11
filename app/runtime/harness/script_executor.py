@@ -1,0 +1,452 @@
+# @Time    : 2026-12-11 21:26:00
+# @Author  : yangyuexiong
+# @File    : script_executor.py
+
+import asyncio
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+import tempfile
+import time
+from typing import Any, Callable
+
+from loguru import logger
+
+from app.core.config import get_config
+from app.core.enums import ToolExecutionType
+
+_MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB stdout/stderr cap
+_MAX_FSIZE_BYTES = 10 * 1024 * 1024  # 10 MB max single file write
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_BLOCKED_ENV_KEYS = frozenset(
+    {
+        "SECRET_KEY",
+        "CREDENTIAL_ENCRYPTION_KEY",
+        "POSTGRESQL_PASSWORD",
+        "MYSQL_PASSWORD",
+        "REDIS_PWD",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENSANDBOX_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+    }
+)
+
+
+@dataclass(slots=True)
+class ScriptExecResult:
+    """统一脚本执行结果结构（兼容 subprocess 与 OpenSandbox 双引擎）。"""
+
+    ok: bool
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    duration_ms: int
+    timed_out: bool = False
+    sandbox_mode: str = "subprocess"
+    error_message: str | None = None
+    truncated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _truncate_text(raw: bytes | str, limit: int = _MAX_OUTPUT_BYTES) -> tuple[str, bool]:
+    """将输出安全解码并按字节上限截断，防止超大输出撑爆内存。"""
+    if isinstance(raw, bytes):
+        if len(raw) > limit:
+            return raw[:limit].decode("utf-8", errors="replace") + "\n...[输出已截断]", True
+        return raw.decode("utf-8", errors="replace"), False
+    encoded = raw.encode("utf-8", errors="replace")
+    if len(encoded) > limit:
+        return encoded[:limit].decode("utf-8", errors="replace") + "\n...[输出已截断]", True
+    return raw, False
+
+
+def _build_arg_env_vars(arguments: dict[str, Any]) -> dict[str, str]:
+    """将简单标量入参安全映射为 YP_ARG_<KEY> 环境变量，同时提供完整的 YP_TOOL_ARGS_JSON。"""
+    env_vars: dict[str, str] = {
+        "YP_TOOL_ARGS_JSON": json.dumps(arguments or {}, ensure_ascii=False),
+    }
+    for raw_k, raw_v in (arguments or {}).items():
+        norm_k = re.sub(r"[^A-Za-z0-9_]", "_", str(raw_k)).upper().strip("_")
+        if not norm_k or not _SAFE_ENV_KEY_RE.match(norm_k):
+            continue
+        if isinstance(raw_v, (str, int, float, bool)):
+            val_str = str(raw_v)
+            if len(val_str) <= 4096:
+                env_vars[f"YP_ARG_{norm_k}"] = val_str
+    return env_vars
+
+
+def _build_clean_env(
+    *,
+    workdir: str,
+    arguments: dict[str, Any],
+    allowed_env: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """从零构造最小白名单环境变量，绝不继承父进程敏感环境变量。"""
+    clean: dict[str, str] = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HOME": workdir,
+        "TMPDIR": workdir,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+    }
+    clean.update(_build_arg_env_vars(arguments))
+    if isinstance(allowed_env, dict):
+        for k, v in allowed_env.items():
+            key = str(k).strip()
+            if not key or key.upper() in _BLOCKED_ENV_KEYS or key.upper().startswith("YP_SECRET"):
+                continue
+            if _SAFE_ENV_KEY_RE.match(key.upper()):
+                clean[key] = str(v)
+    return clean
+
+
+def _make_posix_rlimit_preexec(timeout_seconds: int) -> Callable[[], None] | None:
+    """构造 POSIX 子进程资源硬限额钩子（不兼容的操作系统限额自动降级忽略）。"""
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    cpu_limit = max(int(timeout_seconds) + 2, 5)
+
+    def _apply_limits() -> None:
+        for res_const, soft, hard in (
+            (getattr(resource, "RLIMIT_CPU", None), cpu_limit, cpu_limit + 2),
+            (getattr(resource, "RLIMIT_FSIZE", None), _MAX_FSIZE_BYTES, _MAX_FSIZE_BYTES),
+        ):
+            if res_const is None:
+                continue
+            try:
+                cur_soft, cur_hard = resource.getrlimit(res_const)
+                eff_hard = hard if cur_hard == resource.RLIM_INFINITY else min(hard, cur_hard)
+                eff_soft = min(soft, eff_hard)
+                resource.setrlimit(res_const, (eff_soft, eff_hard))
+            except Exception:
+                pass
+
+    return _apply_limits
+
+
+async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    """强杀子进程所属整棵进程组，防止 Shell 派生的后台孙子进程残留。"""
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:
+        pass
+
+
+class SubprocessScriptExecutor:
+    """Tier 1 进程级隔离执行器：无 shell 注入、环境变量清零、独立临时目录、进程组超时强杀与输出截断。"""
+
+    async def execute(
+        self,
+        *,
+        execution_type: str,
+        script_content: str,
+        arguments: dict[str, Any],
+        timeout_seconds: int = 30,
+        allowed_env: dict[str, Any] | None = None,
+    ) -> ScriptExecResult:
+        started = time.perf_counter()
+        if not script_content or not script_content.strip():
+            return ScriptExecResult(
+                ok=False,
+                exit_code=None,
+                stdout="",
+                stderr="",
+                duration_ms=0,
+                sandbox_mode="subprocess",
+                error_message="脚本内容不能为空",
+            )
+
+        is_python = execution_type == ToolExecutionType.PYTHON_SCRIPT
+        is_shell = execution_type == ToolExecutionType.SHELL_SCRIPT
+        if not is_python and not is_shell:
+            return ScriptExecResult(
+                ok=False,
+                exit_code=None,
+                stdout="",
+                stderr="",
+                duration_ms=0,
+                sandbox_mode="subprocess",
+                error_message=f"不支持的脚本执行类型: {execution_type}",
+            )
+
+        timeout_sec = max(1, min(int(timeout_seconds or 30), 300))
+        args_bytes = json.dumps(arguments or {}, ensure_ascii=False).encode("utf-8")
+
+        with tempfile.TemporaryDirectory(prefix="yp_tool_") as tmpdir:
+            ext = ".py" if is_python else ".sh"
+            script_path = Path(tmpdir) / f"tool_script{ext}"
+            script_path.write_text(script_content, encoding="utf-8")
+            os.chmod(script_path, 0o700)
+
+            cmd = [sys.executable, "-I", str(script_path)] if is_python else ["/bin/bash", "--noprofile", "--norc", str(script_path)]
+            clean_env = _build_clean_env(workdir=tmpdir, arguments=arguments, allowed_env=allowed_env)
+
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=tmpdir,
+                    env=clean_env,
+                    start_new_session=True,
+                    preexec_fn=_make_posix_rlimit_preexec(timeout_sec),
+                )
+            except Exception as exc:
+                return ScriptExecResult(
+                    ok=False,
+                    exit_code=None,
+                    stdout="",
+                    stderr="",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    sandbox_mode="subprocess",
+                    error_message=f"启动脚本子进程失败（{type(exc).__name__}）：{str(exc)[:200]}",
+                )
+
+            try:
+                raw_out, raw_err = await asyncio.wait_for(proc.communicate(input=args_bytes), timeout=float(timeout_sec))
+            except asyncio.TimeoutError:
+                await _kill_process_group(proc)
+                return ScriptExecResult(
+                    ok=False,
+                    exit_code=None,
+                    stdout="",
+                    stderr="",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    timed_out=True,
+                    sandbox_mode="subprocess",
+                    error_message=f"脚本执行超时（>{timeout_sec}s），已强制终止进程组",
+                )
+
+            stdout_text, out_trunc = _truncate_text(raw_out or b"")
+            stderr_text, err_trunc = _truncate_text(raw_err or b"")
+            exit_code = int(proc.returncode or 0)
+            return ScriptExecResult(
+                ok=(exit_code == 0),
+                exit_code=exit_code,
+                stdout=stdout_text.strip(),
+                stderr=stderr_text.strip(),
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                timed_out=False,
+                sandbox_mode="subprocess",
+                error_message=None if exit_code == 0 else (stderr_text.strip()[:260] or f"脚本返回非零退出码 {exit_code}"),
+                truncated=(out_trunc or err_trunc),
+            )
+
+
+class OpenSandboxScriptExecutor:
+    """Tier 2 生产容器沙箱执行器：通过 opensandbox SDK 连接 OpenSandbox 控制面执行并自动销毁。"""
+
+    async def execute(
+        self,
+        *,
+        execution_type: str,
+        script_content: str,
+        arguments: dict[str, Any],
+        timeout_seconds: int = 30,
+        allowed_env: dict[str, Any] | None = None,
+        sandbox_image: str | None = None,
+        sandbox_factory: Callable[..., Any] | None = None,
+    ) -> ScriptExecResult:
+        started = time.perf_counter()
+        if not script_content or not script_content.strip():
+            return ScriptExecResult(
+                ok=False,
+                exit_code=None,
+                stdout="",
+                stderr="",
+                duration_ms=0,
+                sandbox_mode="opensandbox",
+                error_message="脚本内容不能为空",
+            )
+
+        conf = get_config()
+        image = (sandbox_image or conf.OPENSANDBOX_DEFAULT_IMAGE or "python:3.12-slim").strip()
+        timeout_sec = max(1, min(int(timeout_seconds or 30), 300))
+        use_server_proxy = bool(conf.OPENSANDBOX_USE_SERVER_PROXY)
+
+        sandbox: Any = None
+        try:
+            if sandbox_factory is not None:
+                sandbox = await sandbox_factory(
+                    image=image,
+                    domain=conf.OPENSANDBOX_DOMAIN,
+                    api_key=conf.OPENSANDBOX_API_KEY,
+                    use_server_proxy=use_server_proxy,
+                    timeout_seconds=timeout_sec,
+                )
+                write_entry_cls = None
+            else:
+                try:
+                    from opensandbox import Sandbox
+                    from opensandbox.config import ConnectionConfig
+                    from opensandbox.models import WriteEntry
+                except ImportError:
+                    return ScriptExecResult(
+                        ok=False,
+                        exit_code=None,
+                        stdout="",
+                        stderr="",
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                        sandbox_mode="opensandbox",
+                        error_message="未安装 opensandbox Python SDK，请先执行 `uv add opensandbox` 并启动 opensandbox-server",
+                    )
+
+                conn_kwargs: dict[str, Any] = {
+                    "domain": conf.OPENSANDBOX_DOMAIN,
+                    "use_server_proxy": use_server_proxy,
+                }
+                if conf.OPENSANDBOX_API_KEY:
+                    conn_kwargs["api_key"] = conf.OPENSANDBOX_API_KEY
+                sandbox = await Sandbox.create(
+                    image,
+                    timeout=timedelta(seconds=max(timeout_sec + 30, int(conf.OPENSANDBOX_TIMEOUT_SECONDS or 120))),
+                    connection_config=ConnectionConfig(**conn_kwargs),
+                )
+                write_entry_cls = WriteEntry
+
+            is_python = execution_type == ToolExecutionType.PYTHON_SCRIPT
+            script_path = "/tmp/yp_tool.py" if is_python else "/tmp/yp_tool.sh"
+            args_path = "/tmp/yp_args.json"
+            args_json = json.dumps(arguments or {}, ensure_ascii=False)
+
+            if write_entry_cls is not None:
+                entries = [
+                    write_entry_cls(path=script_path, data=script_content, mode=700),
+                    write_entry_cls(path=args_path, data=args_json, mode=644),
+                ]
+            else:
+                entries = [
+                    {"path": script_path, "data": script_content, "mode": 700},
+                    {"path": args_path, "data": args_json, "mode": 644},
+                ]
+            await sandbox.files.write_files(entries)
+
+            env_prefix_parts: list[str] = []
+            env_vars = _build_arg_env_vars(arguments)
+            if isinstance(allowed_env, dict):
+                for k, v in allowed_env.items():
+                    key = str(k).strip()
+                    if key and key.upper() not in _BLOCKED_ENV_KEYS and _SAFE_ENV_KEY_RE.match(key.upper()):
+                        env_vars[key] = str(v)
+            for k, v in env_vars.items():
+                safe_v = str(v).replace("'", "'\"'\"'")
+                env_prefix_parts.append(f"{k}='{safe_v}'")
+            env_prefix = " ".join(env_prefix_parts)
+            base_cmd = f"python3 -I {script_path} < {args_path}" if is_python else f"bash --noprofile --norc {script_path} < {args_path}"
+            full_cmd = f"{env_prefix} {base_cmd}" if env_prefix else base_cmd
+
+            execution = await asyncio.wait_for(sandbox.commands.run(full_cmd), timeout=float(timeout_sec))
+
+            logs = getattr(execution, "logs", None)
+            stdout_chunks = getattr(logs, "stdout", None) or []
+            stderr_chunks = getattr(logs, "stderr", None) or []
+            raw_stdout = "".join(getattr(c, "text", str(c)) for c in stdout_chunks)
+            raw_stderr = "".join(getattr(c, "text", str(c)) for c in stderr_chunks)
+            exit_code = getattr(execution, "exit_code", None)
+            if exit_code is None:
+                exit_code = 1 if (raw_stderr and not raw_stdout) else 0
+
+            stdout_text, out_trunc = _truncate_text(raw_stdout)
+            stderr_text, err_trunc = _truncate_text(raw_stderr)
+            return ScriptExecResult(
+                ok=(int(exit_code) == 0),
+                exit_code=int(exit_code),
+                stdout=stdout_text.strip(),
+                stderr=stderr_text.strip(),
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                timed_out=False,
+                sandbox_mode="opensandbox",
+                error_message=None if int(exit_code) == 0 else (stderr_text.strip()[:260] or f"OpenSandbox 退出码 {exit_code}"),
+                truncated=(out_trunc or err_trunc),
+            )
+        except asyncio.TimeoutError:
+            return ScriptExecResult(
+                ok=False,
+                exit_code=None,
+                stdout="",
+                stderr="",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                timed_out=True,
+                sandbox_mode="opensandbox",
+                error_message=f"OpenSandbox 脚本执行超时（>{timeout_sec}s）",
+            )
+        except Exception as exc:
+            logger.warning(f"OpenSandbox 脚本执行失败: {type(exc).__name__}: {exc}")
+            return ScriptExecResult(
+                ok=False,
+                exit_code=None,
+                stdout="",
+                stderr="",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                sandbox_mode="opensandbox",
+                error_message=f"OpenSandbox 执行异常（{type(exc).__name__}）：{str(exc)[:220]}",
+            )
+        finally:
+            if sandbox is not None:
+                try:
+                    await sandbox.destroy()
+                except Exception:
+                    pass
+
+
+_SUBPROCESS_EXECUTOR = SubprocessScriptExecutor()
+_OPENSANDBOX_EXECUTOR = OpenSandboxScriptExecutor()
+
+
+async def execute_script_tool(
+    *,
+    execution_type: str,
+    script_content: str,
+    arguments: dict[str, Any],
+    timeout_seconds: int = 30,
+    allowed_env: dict[str, Any] | None = None,
+    sandbox_mode: str | None = None,
+    sandbox_image: str | None = None,
+    sandbox_factory: Callable[..., Any] | None = None,
+) -> ScriptExecResult:
+    """按配置分发脚本执行到 subprocess 进程隔离或 OpenSandbox 容器沙箱。"""
+    conf = get_config()
+    effective_mode = (sandbox_mode or conf.SCRIPT_SANDBOX_MODE or "subprocess").strip().lower()
+    if effective_mode == "opensandbox":
+        return await _OPENSANDBOX_EXECUTOR.execute(
+            execution_type=execution_type,
+            script_content=script_content,
+            arguments=arguments,
+            timeout_seconds=timeout_seconds,
+            allowed_env=allowed_env,
+            sandbox_image=sandbox_image,
+            sandbox_factory=sandbox_factory,
+        )
+    return await _SUBPROCESS_EXECUTOR.execute(
+        execution_type=execution_type,
+        script_content=script_content,
+        arguments=arguments,
+        timeout_seconds=timeout_seconds,
+        allowed_env=allowed_env,
+    )

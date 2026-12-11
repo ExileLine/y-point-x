@@ -23,7 +23,7 @@ def upgrade() -> None:
         sa.Column(
             "allow_auto_match",
             sa.Boolean(),
-            server_default=sa.text("1"),
+            server_default=sa.true(),
             nullable=False,
             comment="是否允许对话按用户消息自动匹配挂载",
         ),

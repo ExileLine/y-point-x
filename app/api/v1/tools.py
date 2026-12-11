@@ -13,6 +13,7 @@ from app.schemas.tools.tool import (
     McpServerCreateIn,
     McpServerUpdateIn,
     ToolCreateIn,
+    ToolTestRunIn,
     ToolUpdateIn,
 )
 from app.services.tools import tool_service
@@ -62,6 +63,17 @@ async def delete_tool(
     """逻辑删除非内置自定义工具。"""
     await tool_service.delete_tool(db, tool_uid)
     return api_response(code=204)
+
+
+@router.post("/tools/{tool_uid}/test", summary="在线试运行自定义工具")
+async def test_tool(
+    tool_uid: str,
+    payload: ToolTestRunIn,
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """在线试运行自定义 Python/Shell 脚本工具或 HTTP Webhook 工具，返回退出码、耗时与输出。"""
+    return api_response(data=await tool_service.test_custom_tool(db, tool_uid, payload))
 
 
 @router.get("/mcp-servers", summary="分页查询 MCP Server 列表")

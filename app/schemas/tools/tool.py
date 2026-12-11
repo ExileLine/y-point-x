@@ -29,6 +29,8 @@ class ToolCreateIn(BaseModel):
     input_schema_json: dict[str, Any] = Field(default_factory=dict, description="参数 JSON Schema", examples=[{}])
     execution_config_json: dict[str, Any] = Field(default_factory=dict, description="执行配置", examples=[{}])
     default_requires_approval: bool = Field(default=False, description="默认是否需审批", examples=[False])
+    allow_auto_match: bool = Field(default=True, description="是否允许对话按消息自动匹配挂载", examples=[True])
+    tags_json: list[str] = Field(default_factory=list, description="工具领域标签列表", examples=[["运维", "端口检测"]])
     timeout_seconds: int = Field(default=30, ge=1, le=300, description="超时秒数", examples=[30])
     is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
 
@@ -38,13 +40,23 @@ class ToolUpdateIn(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=128, description="工具名称", examples=["企业搜索"])
     description: str | None = Field(default=None, description="工具用途说明", examples=["检索企业内部接口"])
+    execution_type: ToolExecutionType | None = Field(default=None, description="执行机制", examples=[ToolExecutionType.PYTHON_SCRIPT])
     risk_level: ToolRiskLevel | None = Field(default=None, description="风险等级", examples=[ToolRiskLevel.READ_ONLY])
     callability: ToolCallability | None = Field(default=None, description="可调用性", examples=[ToolCallability.CALLABLE])
     input_schema_json: dict[str, Any] | None = Field(default=None, description="参数 JSON Schema", examples=[{}])
     execution_config_json: dict[str, Any] | None = Field(default=None, description="执行配置", examples=[{}])
     default_requires_approval: bool | None = Field(default=None, description="默认是否需审批", examples=[False])
+    allow_auto_match: bool | None = Field(default=None, description="是否允许对话按消息自动匹配挂载", examples=[True])
+    tags_json: list[str] | None = Field(default=None, description="工具领域标签列表", examples=[["运维", "端口检测"]])
     timeout_seconds: int | None = Field(default=None, ge=1, le=300, description="超时秒数", examples=[30])
     is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
+
+
+class ToolTestRunIn(BaseModel):
+    """自定义工具在线试运行请求契约。"""
+
+    arguments: dict[str, Any] = Field(default_factory=dict, description="测试入参 JSON 对象", examples=[{"host": "127.0.0.1"}])
+    sandbox_mode: str | None = Field(default=None, max_length=32, description="可选覆盖沙箱模式（subprocess / opensandbox）", examples=["subprocess"])
 
 
 class ToolOut(BaseModel):
@@ -63,6 +75,8 @@ class ToolOut(BaseModel):
     input_schema_json: dict[str, Any] = Field(default_factory=dict, description="参数 Schema", examples=[{}])
     execution_config_json: dict[str, Any] = Field(default_factory=dict, description="执行配置", examples=[{}])
     default_requires_approval: bool = Field(description="默认需审批", examples=[False])
+    allow_auto_match: bool = Field(default=True, description="是否允许对话自动匹配", examples=[True])
+    tags_json: list[str] = Field(default_factory=list, description="领域标签列表", examples=[[]])
     timeout_seconds: int = Field(description="超时秒数", examples=[30])
     is_enabled: bool = Field(description="是否启用", examples=[True])
     is_builtin: bool = Field(description="是否内置工具", examples=[True])
