@@ -324,6 +324,7 @@ async def get_run_tree(db: AsyncSession, user_id: int, run_uid: str) -> dict[str
         "session_uid": target.session_uid,
         "mcp_routing": root_snapshot.get("mcp_routing"),
         "kb_routing": root_snapshot.get("kb_routing"),
+        "skill_routing": root_snapshot.get("skill_routing"),
         "runs": [_serialize_run(r) for r in runs],
         "plan_tasks": [
             {

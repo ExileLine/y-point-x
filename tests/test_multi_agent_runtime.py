@@ -2268,3 +2268,138 @@ def test_kb_two_layer_routing_and_auto_match(monkeypatch):
             assert any(item["kb_uid"] == kb_uid and item["match_source"] == "auto_matched" for item in kb_routing["items"])
         finally:
             client.delete(f"/api/v1/knowledge-bases/{kb_uid}", headers=headers)
+
+
+def test_skill_two_layer_routing_and_auto_match(monkeypatch):
+    """验证 Skills 两层决策路由：寒暄零挂载、非空技能按需自动匹配、仅手动技能跳过/勾选常驻、提示词口径与 Run Inspector skill_routing。"""
+    import uuid
+    from types import SimpleNamespace
+
+    from app.runtime.engine.agent_factory import compose_system_instructions
+    from app.runtime.engine.skill_matcher import resolve_skill_candidates_for_turn
+
+    _force_demo_snapshot(monkeypatch)
+
+    sk_auto = SimpleNamespace(
+        skill_uid="skl_auto_1",
+        code="sql_slow_query_audit",
+        name="SQL 慢查询审计规范",
+        description="针对 MySQL 与 PostgreSQL 慢查询检查执行计划与复合索引优化",
+        instructions_markdown="1. 检查 EXPLAIN 执行计划；2. 优先消除全表扫描。",
+        tags_json=["SQL", "慢查询", "索引优化"],
+        allow_auto_match=True,
+    )
+    sk_empty = SimpleNamespace(
+        skill_uid="skl_empty_1",
+        code="empty_sql_skill",
+        name="空指令 SQL 技能",
+        description="SQL 慢查询优化",
+        instructions_markdown="",
+        tags_json=["SQL"],
+        allow_auto_match=True,
+    )
+    sk_manual = SimpleNamespace(
+        skill_uid="skl_manual_1",
+        code="prod_hotfix_skill",
+        name="生产热修复审批流程",
+        description="SQL 变更与生产热修复规范",
+        instructions_markdown="必须先由架构师双人复核。",
+        tags_json=["SQL", "热修复"],
+        allow_auto_match=False,
+    )
+    all_skills = [sk_auto, sk_empty, sk_manual]
+
+    # 寒暄不触发自动匹配
+    greet = resolve_skill_candidates_for_turn(
+        user_message="在吗？你好",
+        agent_bound_specs=[],
+        pinned_user_uids=[],
+        all_enabled_skills=all_skills,
+    )
+    assert greet["selected_skills"] == []
+    assert greet["skill_routing"]["auto_matched_count"] == 0
+    assert greet["skill_routing"]["skipped_count"] == 3
+
+    # 领域消息自动匹配非空且 allow_auto_match=True 的技能，并以 on_demand 模式挂载
+    matched = resolve_skill_candidates_for_turn(
+        user_message="帮我分析这条 MySQL 慢查询的索引优化方案",
+        agent_bound_specs=[],
+        pinned_user_uids=[],
+        all_enabled_skills=all_skills,
+    )
+    assert [s["skill_uid"] for s in matched["selected_skills"]] == ["skl_auto_1"]
+    assert matched["selected_skills"][0]["load_mode"] == "on_demand"
+    assert matched["skill_routing"]["auto_matched_count"] == 1
+    assert matched["skill_routing"]["items"][0]["match_source"] == "auto_matched"
+
+    # 手动勾选绕过 allow_auto_match=False 并以 always_inject 常驻注入
+    pinned = resolve_skill_candidates_for_turn(
+        user_message="在吗？",
+        agent_bound_specs=[],
+        pinned_user_uids=["skl_manual_1"],
+        all_enabled_skills=all_skills,
+    )
+    assert [s["skill_uid"] for s in pinned["selected_skills"]] == ["skl_manual_1"]
+    assert pinned["selected_skills"][0]["load_mode"] == "always_inject"
+    assert pinned["skill_routing"]["pinned_count"] == 1
+    assert pinned["skill_routing"]["items"][0]["match_source"] == "pinned_user"
+
+    # 校验 Layer 2 系统指令口径
+    instr = compose_system_instructions(
+        {
+            "instructions": {"system_prompt": "助手"},
+            "skills": matched["selected_skills"],
+        }
+    )
+    assert "本轮候选按需技能目录" in instr
+    assert "自主决定是否需要调用 load_skill" in instr
+    assert "[系统按消息自动匹配]" in instr
+
+    # 端到端校验 Run Inspector 返回 skill_routing
+    suffix = uuid.uuid4().hex[:6]
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        sk_resp = client.post(
+            "/api/v1/skills",
+            headers=headers,
+            json={
+                "code": f"skl_route_{suffix}",
+                "name": f"慢查询诊断规范 {suffix}",
+                "description": "用于分析数据库慢查询与索引覆盖",
+                "instructions_markdown": "1. 执行 EXPLAIN；2. 检查回表与联合索引最左前缀。",
+                "tags_json": ["慢查询", "索引"],
+                "allow_auto_match": True,
+                "is_enabled": True,
+            },
+        )
+        assert sk_resp.status_code == 201
+        skill_uid = sk_resp.json()["data"]["skill_uid"]
+        assert sk_resp.json()["data"]["allow_auto_match"] is True
+
+        try:
+            sess_uid = client.post("/api/v1/sessions", headers=headers, json={"title": "Skill 两层路由测试"}).json()["data"]["session_uid"]
+            run_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_skr_1", "role": "user", "content": "请帮我做数据库慢查询诊断和索引优化"}],
+                    "forwardedProps": {
+                        "thinking_mode": "auto",
+                        "idempotency_key": f"skr_{suffix}",
+                    },
+                },
+            )
+            assert run_resp.status_code == 200
+            detail = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+            root_run_uid = detail["last_run_uid"]
+            tree = client.get(f"/api/v1/runs/{root_run_uid}/tree", headers=headers).json()["data"]
+            skill_routing = tree.get("skill_routing")
+            assert skill_routing is not None
+            assert skill_routing["auto_matched_count"] >= 1
+            assert any(
+                item["skill_uid"] == skill_uid and item["match_source"] == "auto_matched" and item["load_mode"] == "on_demand"
+                for item in skill_routing["items"]
+            )
+        finally:
+            client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)

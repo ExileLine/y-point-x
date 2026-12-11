@@ -47,18 +47,33 @@ def compose_system_instructions(snapshot: dict[str, Any], *, is_subagent: bool =
         sections.append(harness_rules)
 
     skills = snapshot.get("skills") or []
+    skill_source_labels = {
+        "pinned_user": "用户手动勾选",
+        "agent_bound": "Agent 绑定",
+        "auto_matched": "系统按消息自动匹配",
+    }
     always_skills = [s for s in skills if s.get("load_mode") == SkillLoadMode.ALWAYS_INJECT and s.get("instructions_markdown")]
     if always_skills:
         skill_lines = ["【常驻技能指令】"]
         for s in always_skills:
-            skill_lines.append(f"- {s['name']} ({s['code']}): {s['instructions_markdown']}")
+            src_label = skill_source_labels.get(str(s.get("match_source") or ""), "常驻")
+            skill_lines.append(f"- [{src_label}] {s['name']} ({s['code']}): {s['instructions_markdown']}")
         sections.append("\n".join(skill_lines))
 
     on_demand_skills = [s for s in skills if s.get("load_mode") != SkillLoadMode.ALWAYS_INJECT]
     if on_demand_skills:
-        catalog_lines = ["【可按需加载技能目录（可调用 load_skill 工具读取完整指南）】"]
+        catalog_lines = [
+            "【本轮候选按需技能目录】",
+            "说明：以下技能仅为本轮可用候选集合，请结合用户真实任务自主决定是否需要调用 load_skill 工具读取完整操作指南；"
+            "若是简单问答或无需该领域专项规范，请直接回答而无需强制调用。",
+        ]
         for s in on_demand_skills:
-            catalog_lines.append(f"- {s['code']}: {s.get('description') or s['name']}")
+            src_label = skill_source_labels.get(str(s.get("match_source") or ""), "候选")
+            reasons = s.get("match_reasons") or []
+            reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            catalog_lines.append(
+                f"- [{src_label}] {s.get('name', s['code'])} (code={s['code']}): {s.get('description') or s['name']}{reason_str}"
+            )
         sections.append("\n".join(catalog_lines))
 
     mcp_servers = snapshot.get("mcp_servers") or []

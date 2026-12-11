@@ -497,11 +497,31 @@ export interface KbRoutingInfo {
   items: KbRoutingItem[];
 }
 
+export interface SkillRoutingItem {
+  skill_uid: string;
+  code: string;
+  name: string;
+  load_mode?: string;
+  match_source: "pinned_user" | "agent_bound" | "auto_matched" | string;
+  match_score: number;
+  match_reasons: string[];
+}
+
+export interface SkillRoutingInfo {
+  strategy: string;
+  total_enabled: number;
+  pinned_count: number;
+  auto_matched_count: number;
+  skipped_count: number;
+  items: SkillRoutingItem[];
+}
+
 export interface RunTreeDetail {
   root_run_uid: string;
   session_uid: string;
   mcp_routing?: McpRoutingInfo | null;
   kb_routing?: KbRoutingInfo | null;
+  skill_routing?: SkillRoutingInfo | null;
   runs: RunSummaryItem[];
   plan_tasks: PlanTaskItem[];
   tool_invocations: RunToolInvocationItem[];

@@ -2804,6 +2804,52 @@ export default function ChatPage() {
                 </div>
               ) : null}
 
+              {inspectorTree.skill_routing ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    技能路由决策（必选 {inspectorTree.skill_routing.pinned_count} · 自动匹配{" "}
+                    {inspectorTree.skill_routing.auto_matched_count} · 跳过 {inspectorTree.skill_routing.skipped_count}）
+                  </div>
+                  {inspectorTree.skill_routing.items.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      本轮未命中需要挂载的技能（零额外指令开销）
+                    </div>
+                  ) : (
+                    inspectorTree.skill_routing.items.map((item) => {
+                      const srcMap: Record<string, { label: string; color?: string }> = {
+                        pinned_user: { label: "手动勾选", color: "blue" },
+                        agent_bound: { label: "Agent 绑定", color: "purple" },
+                        auto_matched: { label: "自动匹配", color: "green" },
+                      };
+                      const meta = srcMap[item.match_source] || { label: item.match_source };
+                      return (
+                        <div key={item.skill_uid} className="yp-inspector-run-row">
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{item.name}</span>
+                              <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                {meta.label}
+                              </Tag>
+                              <Tag style={{ marginInlineEnd: 0 }}>
+                                {item.load_mode === "always_inject" ? "常驻" : "按需"}
+                              </Tag>
+                            </Space>
+                            {item.match_reasons?.length ? (
+                              <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                {item.match_reasons.join(" · ")}
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {item.code}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
+
               {inspectorTree.plan_tasks.length > 0 ? (
                 <div className="yp-inspector-section">
                   <div className="yp-inspector-section-title">

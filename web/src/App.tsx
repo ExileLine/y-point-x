@@ -11,6 +11,8 @@ const AgentsPage = lazy(() => import("./pages/AgentsPage"));
 const AgentEditorPage = lazy(() => import("./pages/AgentEditorPage"));
 const ModelsPage = lazy(() => import("./pages/ModelsPage"));
 const ToolsResourcesPage = lazy(() => import("./pages/ToolsResourcesPage"));
+const SkillsPage = lazy(() => import("./pages/SkillsPage"));
+const KnowledgeBasesPage = lazy(() => import("./pages/KnowledgeBasesPage"));
 const RunsPage = lazy(() => import("./pages/RunsPage"));
 
 function RequireAuth({ children }: { children: ReactNode }) {
@@ -48,6 +50,8 @@ export default function App() {
             <Route path="agents/:agentUid" element={<AgentEditorPage />} />
             <Route path="models" element={<ModelsPage />} />
             <Route path="tools" element={<ToolsResourcesPage />} />
+            <Route path="skills" element={<SkillsPage />} />
+            <Route path="knowledge-bases" element={<KnowledgeBasesPage />} />
             <Route path="runs" element={<RunsPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/chat" replace />} />

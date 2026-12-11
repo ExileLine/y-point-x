@@ -1,6 +1,7 @@
 import { App as AntdApp, Button, Tooltip } from "antd";
 import {
   Activity,
+  BookOpen,
   Bot,
   ChevronLeft,
   ChevronRight,
@@ -8,6 +9,7 @@ import {
   LogOut,
   MessageSquare,
   Moon,
+  Sparkles,
   Sun,
   Wrench,
 } from "lucide-react";
@@ -22,7 +24,9 @@ const NAV_ITEMS = [
   { to: "/chat", label: "对话", icon: MessageSquare },
   { to: "/agents", label: "Agent 管理", icon: Bot },
   { to: "/models", label: "模型管理", icon: Cpu },
-  { to: "/tools", label: "工具与资源", icon: Wrench },
+  { to: "/tools", label: "工具与 MCP", icon: Wrench },
+  { to: "/skills", label: "技能 Skills", icon: Sparkles },
+  { to: "/knowledge-bases", label: "知识库", icon: BookOpen },
   { to: "/runs", label: "运行记录", icon: Activity },
 ];
 

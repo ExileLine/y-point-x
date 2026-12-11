@@ -998,8 +998,9 @@ flowchart TD
 
 1. **Embedding 模型分类与对话隔离**：
    - 模型发现（`GET /api/v1/llm/providers/{provider_uid}/discover-models`）自动识别 Embedding 模型并返回 `is_embedding`；模型管理页新增「对话 / 推理模型」与「向量模型（Embedding）」用途区分与紫色 `Embedding` 标签，对话与 Agent 模型选择器自动过滤纯 Embedding 模型。
-2. **MCP 与知识库两层决策路由开关**：
-   - `yp_mcp_server` 与 `yp_knowledge_base` 均新增 `allow_auto_match`（默认 `True`），支持在「工具与资源」页按需开启「自动匹配」或设为「仅手动」；运行快照记录 `mcp_routing` / `kb_routing`，并在对话 Run Inspector 抽屉中透明展示必选/自动匹配/跳过统计与命中依据。
+2. **MCP、知识库与 Skills 统一两层决策路由与独立导航**：
+   - `yp_mcp_server`、`yp_knowledge_base` 与 `yp_skill_definition` 均新增 `allow_auto_match`（默认 `True`），支持按需开启「自动匹配」或设为「仅手动」；运行快照统一记录 `mcp_routing` / `kb_routing` / `skill_routing`，并在对话 Run Inspector 抽屉中透明展示必选/自动匹配/跳过统计与命中依据。
+   - 前端侧边栏已将原「工具与资源」拆分为独立的 **「工具与 MCP」**（`/tools`）、**「技能 Skills」**（`/skills`）与 **「知识库」**（`/knowledge-bases`）三个一级菜单与独立懒加载页面。
 3. **新增 REST 接口清单**：
    - **附件多模态**：`POST /api/v1/attachments`、`GET /api/v1/attachments/{attachment_uid}/content`、`DELETE /api/v1/attachments/{attachment_uid}`。
    - **知识库 RAG 文档与召回**：`GET/POST /api/v1/knowledge-bases/{kb_uid}/documents`、`GET /api/v1/knowledge-bases/{kb_uid}/documents/{doc_uid}/chunks`、`DELETE /api/v1/knowledge-bases/{kb_uid}/documents/{doc_uid}`、`POST /api/v1/knowledge-bases/{kb_uid}/reindex`、`POST /api/v1/knowledge-bases/{kb_uid}/retrieve`。

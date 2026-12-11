@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : skill_definition.py
 
-from sqlalchemy import BigInteger, Boolean, Index, JSON, String, Text
+from sqlalchemy import BigInteger, Boolean, Index, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import SkillState
@@ -28,6 +28,13 @@ class SkillDefinition(CustomBaseModel):
     description: Mapped[str] = mapped_column(String(512), nullable=False, default="", comment="简短触发说明")
     version: Mapped[str] = mapped_column(String(32), nullable=False, default="1.0.0", comment="技能版本号")
     state: Mapped[str] = mapped_column(String(32), nullable=False, default=SkillState.ACTIVE, comment="生命周期状态")
+    allow_auto_match: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("1"),
+        comment="是否允许对话按用户消息自动匹配挂载",
+    )
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
     instructions_markdown: Mapped[str | None] = mapped_column(Text, nullable=True, comment="轻量级技能指令正文")
     package_uri: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="技能包存储 URI")

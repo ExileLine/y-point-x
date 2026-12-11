@@ -22,6 +22,7 @@ from app.models.tools.mcp_server import McpServer
 from app.models.tools.tool_definition import ToolDefinition
 from app.runtime.engine.kb_matcher import resolve_kb_candidates_for_turn
 from app.runtime.engine.mcp_matcher import resolve_mcp_candidates_for_turn
+from app.runtime.engine.skill_matcher import resolve_skill_candidates_for_turn
 from app.runtime.engine.subagent_matcher import load_available_subagents, match_subagents_for_message
 from app.schemas.agents.agent import (
     AgentCreateIn,
@@ -468,7 +469,7 @@ async def build_agent_config_snapshot(
     mcp_servers = mcp_route_result["selected_mcps"]
     mcp_routing = mcp_route_result["mcp_routing"]
 
-    skills: list[dict] = []
+    agent_bound_skills: list[dict] = []
     skill_bindings = (
         await db.execute(
             select(AgentSkillBinding)
@@ -487,42 +488,33 @@ async def build_agent_config_snapshot(
             )
         ).scalars().first()
         if skill:
-            skills.append(
+            agent_bound_skills.append(
                 {
                     "skill_uid": skill.skill_uid,
                     "code": skill.code,
                     "name": skill.name,
                     "load_mode": sb.load_mode,
-                    "description": skill.description,
+                    "description": skill.description or "",
                     "instructions_markdown": skill.instructions_markdown,
+                    "tags": list(skill.tags_json or []),
                 }
             )
 
-    if extra_skill_uids:
-        seen_skills = {s["skill_uid"] for s in skills}
-        extra_skills = (
-            await db.execute(
-                select(SkillDefinition).where(
-                    SkillDefinition.skill_uid.in_(extra_skill_uids),
-                    SkillDefinition.is_enabled.is_(True),
-                    SkillDefinition.is_deleted == 0,
-                )
-            )
-        ).scalars().all()
-        for skill in extra_skills:
-            if skill.skill_uid in seen_skills:
-                continue
-            seen_skills.add(skill.skill_uid)
-            skills.append(
-                {
-                    "skill_uid": skill.skill_uid,
-                    "code": skill.code,
-                    "name": skill.name,
-                    "load_mode": "always_inject",
-                    "description": skill.description,
-                    "instructions_markdown": skill.instructions_markdown,
-                }
-            )
+    all_enabled_skills = (
+        await db.execute(
+            select(SkillDefinition)
+            .where(SkillDefinition.is_enabled.is_(True), SkillDefinition.is_deleted == 0)
+            .order_by(SkillDefinition.id.asc())
+        )
+    ).scalars().all()
+    skill_route_result = resolve_skill_candidates_for_turn(
+        user_message=user_message,
+        agent_bound_specs=agent_bound_skills,
+        pinned_user_uids=extra_skill_uids,
+        all_enabled_skills=list(all_enabled_skills),
+    )
+    skills = skill_route_result["selected_skills"]
+    skill_routing = skill_route_result["skill_routing"]
 
     agent_bound_kbs: list[dict] = []
     kb_bindings = (
@@ -626,6 +618,7 @@ async def build_agent_config_snapshot(
         "tools": tools,
         "mcp_routing": mcp_routing,
         "mcp_servers": mcp_servers,
+        "skill_routing": skill_routing,
         "skills": skills,
         "kb_routing": kb_routing,
         "knowledge_bases": knowledge_bases,
