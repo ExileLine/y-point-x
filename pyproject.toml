@@ -23,6 +23,9 @@ dependencies = [
   "asyncpg>=0.30.0",
   "uvicorn[standard]>=0.30.6",
   "email-validator>=2.3.0",
+  "cryptography>=51.0.1",
+  "pydantic-ai-slim[anthropic,google,mcp,openai]>=2.80.0",
+  "ag-ui-protocol>=1.0.0",
 ]
 
 [dependency-groups]
@@ -33,6 +36,10 @@ dev = [
 
 [tool.uv]
 package = false
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
 
 [build-system]
 requires = ["setuptools>=68.0"]

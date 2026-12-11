@@ -65,7 +65,7 @@ class ShanghaiDateTime(TypeDecorator[datetime]):
         return shanghai_datetime(value, naive=True)
 
 
-TABLE_PREFIX = ""  # 表名称前缀
+TABLE_PREFIX = "yp_"  # 表名称前缀
 
 
 class CustomBaseModel(Base):

@@ -1,0 +1,95 @@
+:root {
+  color-scheme: light;
+  --yp-font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --yp-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --yp-font-size-xs: 12px;
+  --yp-font-size-sm: 13px;
+  --yp-font-size-md: 14px;
+  --yp-font-size-lg: 16px;
+  --yp-font-size-page-title: 22px;
+
+  --yp-line-height-tight: 1.3;
+  --yp-line-height-body: 1.65;
+
+  --yp-space-1: 4px;
+  --yp-space-2: 8px;
+  --yp-space-3: 12px;
+  --yp-space-4: 16px;
+  --yp-space-5: 20px;
+  --yp-space-6: 24px;
+  --yp-space-8: 32px;
+
+  --yp-radius-sm: 4px;
+  --yp-radius-md: 6px;
+  --yp-radius-lg: 8px;
+  --yp-radius-message: 14px;
+  --yp-radius-pill: 999px;
+
+  --yp-border-width: 1px;
+  --yp-focus-width: 2px;
+
+  --yp-nav-width: 208px;
+  --yp-nav-collapsed-width: 60px;
+  --yp-header-height: 48px;
+  --yp-content-max-width: 1360px;
+  --yp-message-max-width: 760px;
+  --yp-chat-rail-width: 256px;
+
+  --yp-color-brand: #2563eb;
+  --yp-color-brand-hover: #1d4ed8;
+  --yp-color-brand-soft: #eff6ff;
+  --yp-color-on-brand: #ffffff;
+
+  --yp-color-page: #fafafb;
+  --yp-color-surface: #ffffff;
+  --yp-color-surface-muted: #f3f4f6;
+  --yp-color-text: #111827;
+  --yp-color-text-secondary: #4b5563;
+  --yp-color-text-muted: #6b7280;
+  --yp-color-border: #e5e7eb;
+  --yp-color-border-subtle: #f1f3f5;
+  --yp-color-focus: #2563eb;
+
+  --yp-color-chat-user-bg: #f3f6fc;
+  --yp-color-chat-user-border: #dbeafe;
+
+  --yp-color-code-bg: #f6f8fa;
+  --yp-color-success-text: #15803d;
+  --yp-color-warning-text: #b45309;
+  --yp-color-error-text: #b91c1c;
+
+  --yp-scrollbar-track: transparent;
+  --yp-scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --yp-scrollbar-thumb-hover: rgba(15, 23, 42, 0.3);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --yp-color-brand: #3b82f6;
+  --yp-color-brand-hover: #60a5fa;
+  --yp-color-brand-soft: rgba(59, 130, 246, 0.14);
+  --yp-color-on-brand: #ffffff;
+
+  --yp-color-page: #0c0e12;
+  --yp-color-surface: #13161c;
+  --yp-color-surface-muted: #1b1f27;
+  --yp-color-text: #f3f4f6;
+  --yp-color-text-secondary: #d1d5db;
+  --yp-color-text-muted: #9ca3af;
+  --yp-color-border: #262b36;
+  --yp-color-border-subtle: #1d222b;
+  --yp-color-focus: #60a5fa;
+
+  --yp-color-chat-user-bg: rgba(59, 130, 246, 0.12);
+  --yp-color-chat-user-border: rgba(59, 130, 246, 0.28);
+
+  --yp-color-code-bg: #181c24;
+  --yp-color-success-text: #4ade80;
+  --yp-color-warning-text: #fbbf24;
+  --yp-color-error-text: #f87171;
+
+  --yp-scrollbar-track: transparent;
+  --yp-scrollbar-thumb: rgba(148, 163, 184, 0.24);
+  --yp-scrollbar-thumb-hover: rgba(148, 163, 184, 0.42);
+}

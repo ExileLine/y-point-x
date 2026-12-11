@@ -93,6 +93,8 @@ class BaseConfig(BaseSettings):
     ENV: str = "development"
     DB_BACKEND: str = "sqlite"
     SECRET_KEY: str = "change-me"
+    CREDENTIAL_ENCRYPTION_KEY: Optional[str] = None
+    DEV_SEED_ENABLED: bool = True
     DEBUG: bool = True
     RUN_HOST: str = "0.0.0.0"
     RUN_PORT: int = 8000
@@ -127,6 +129,10 @@ class BaseConfig(BaseSettings):
     CELERY_TASK_QUEUE: str = "y_point_x_task_queue"
 
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
+
+    AUTH_TOKEN_TTL_SECONDS: int = 3600 * 24 * 7
+    AUTH_COOKIE_NAME: str = "yp_session"
+    AUTH_COOKIE_SECURE: bool = False
 
     SCHEDULER_ENABLED: bool = False
     SCHEDULER_LOCK_TTL: int = 60

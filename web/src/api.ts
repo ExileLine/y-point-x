@@ -1,0 +1,407 @@
+export class ApiError extends Error {
+  status: number;
+  code: number | string | undefined;
+  data: unknown;
+
+  constructor(message: string, status: number, code?: number | string, data?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.data = data;
+  }
+}
+
+let memoryToken: string | null = null;
+
+/** 仅在内存保存访问令牌（开发环境按需从 sessionStorage 恢复刷新态）。 */
+export function getAuthToken(): string | null {
+  if (memoryToken) {
+    return memoryToken;
+  }
+  try {
+    memoryToken = sessionStorage.getItem("yp.auth_token");
+  } catch {
+    memoryToken = null;
+  }
+  return memoryToken;
+}
+
+export function setAuthToken(token: string | null): void {
+  memoryToken = token;
+  try {
+    if (token) {
+      sessionStorage.setItem("yp.auth_token", token);
+    } else {
+      sessionStorage.removeItem("yp.auth_token");
+    }
+  } catch {
+    // 忽略存储限制
+  }
+}
+
+export function createClientId(prefix = "req"): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
+
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (!headers.has("Content-Type") && init.body && !(init.body instanceof FormData)) {
+    headers.set("Content-Type", "application/json");
+  }
+  const token = getAuthToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const resp = await fetch(path, { ...init, headers });
+  if (resp.status === 401) {
+    setAuthToken(null);
+    if (window.location.pathname !== "/login") {
+      window.location.href = "/login";
+    }
+    throw new ApiError("登录状态已失效，请重新登录", 401, 401);
+  }
+
+  const text = await resp.text();
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      if (!resp.ok) {
+        throw new ApiError(text || `请求失败（HTTP ${resp.status}）`, resp.status);
+      }
+      return text as unknown as T;
+    }
+  }
+
+  if (!resp.ok) {
+    const msg =
+      (typeof parsed.message === "string" && parsed.message) ||
+      (typeof parsed.detail === "string" && parsed.detail) ||
+      `请求失败（HTTP ${resp.status}）`;
+    throw new ApiError(msg, resp.status, parsed.code as number | undefined, parsed.data);
+  }
+
+  if ("data" in parsed) {
+    return parsed.data as T;
+  }
+  return parsed as unknown as T;
+}
+
+export async function downloadArtifactText(artifactUid: string): Promise<string> {
+  const token = getAuthToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(`/api/v1/artifacts/${artifactUid}/download`, { headers });
+  if (!resp.ok) {
+    throw new ApiError(`获取产物失败（HTTP ${resp.status}）`, resp.status);
+  }
+  return resp.text();
+}
+
+export interface UserProfile {
+  id: number;
+  username: string;
+  nickname: string | null;
+  mail: string | null;
+}
+
+export interface ModelProviderItem {
+  provider_uid: string;
+  code: string;
+  name: string;
+  provider_type: string;
+  base_url: string | null;
+  api_key_masked: string | null;
+  has_api_key: boolean;
+  timeout_seconds: number;
+  max_retries: number;
+  is_enabled: boolean;
+  is_default: boolean;
+  remark: string | null;
+}
+
+export interface ModelConfigItem {
+  model_uid: string;
+  provider_uid: string;
+  model_code: string;
+  display_name: string;
+  state: string;
+  is_enabled: boolean;
+  is_default: boolean;
+  capabilities_json: string[];
+  supports_reasoning: boolean;
+  supports_tools: boolean;
+  supports_vision: boolean;
+  max_output_tokens: number;
+  sort_order: number;
+}
+
+export interface DiscoveredModelItem {
+  model_code: string;
+  display_name: string;
+  owned_by: string | null;
+  supports_reasoning: boolean;
+  supports_tools: boolean;
+  supports_vision: boolean;
+  already_added: boolean;
+}
+
+export interface ProviderModelDiscoveryResult {
+  ok: boolean;
+  provider_uid: string;
+  message: string;
+  models: DiscoveredModelItem[];
+}
+
+export interface AgentRuntimeSettings {
+  thinking_mode: "disabled" | "auto" | "enabled";
+  reasoning_effort: "low" | "medium" | "high";
+  max_steps: number;
+  max_subagent_depth: number;
+  max_concurrent_subagents: number;
+  run_timeout_seconds: number;
+  tool_timeout_seconds: number;
+  approval_policy: "never" | "on_risky_tools" | "always";
+  artifact_offload_threshold_bytes: number;
+  context_compaction_trigger_ratio: number;
+  keep_recent_turns: number;
+  enable_planning: boolean;
+  enable_subagent_delegation: boolean;
+}
+
+export interface AgentItem {
+  agent_uid: string;
+  code: string;
+  name: string;
+  avatar_url: string | null;
+  description: string | null;
+  tags_json: string[];
+  is_default: boolean;
+  visibility: string;
+  is_enabled: boolean;
+  config_version: number;
+  model_uid: string;
+  fallback_model_uid: string | null;
+  system_prompt: string;
+  prompt_merge_strategy: string;
+  runtime_settings_json: AgentRuntimeSettings;
+  update_time: string | null;
+  bindings?: {
+    tools: Array<{
+      tool_uid: string;
+      is_enabled: boolean;
+      requires_approval_override: boolean | null;
+      sort_order: number;
+    }>;
+    mcp_servers: Array<{
+      mcp_uid: string;
+      is_enabled: boolean;
+      allowed_tool_names_json: string[] | null;
+      blocked_tool_names_json: string[];
+      approval_tool_names_json: string[];
+      sort_order: number;
+    }>;
+    skills: Array<{
+      skill_uid: string;
+      load_mode: string;
+      is_enabled: boolean;
+      sort_order: number;
+    }>;
+    knowledge_bases: Array<{
+      kb_uid: string;
+      retrieval_mode_override: string | null;
+      top_k: number;
+      score_threshold: number;
+      is_enabled: boolean;
+      sort_order: number;
+    }>;
+  };
+}
+
+export interface SessionItem {
+  session_uid: string;
+  default_agent_uid: string;
+  default_agent_name: string;
+  default_agent_code: string | null;
+  default_agent_is_default: boolean;
+  title: string | null;
+  state: string;
+  active_run_uid: string | null;
+  last_run_uid: string | null;
+  last_message_seq: number;
+  update_time: string | null;
+}
+
+export interface PlanTaskItem {
+  task_uid: string;
+  run_uid: string;
+  title: string;
+  state: string;
+  progress_percent: number;
+  result_summary?: string | null;
+}
+
+export interface ArtifactMeta {
+  artifact_uid: string;
+  run_uid: string;
+  name: string;
+  kind: string;
+  mime_type: string;
+  size_bytes: number;
+  state: string;
+}
+
+export interface InterruptItem {
+  interrupt_uid: string;
+  run_uid: string;
+  tool_call_id: string | null;
+  kind: string;
+  state: string;
+  title: string;
+  prompt_text: string | null;
+}
+
+export interface ContextBreakdownPart {
+  tokens: number;
+  bytes: number;
+  count?: number;
+}
+
+export interface ContextBreakdown {
+  total_request_bytes: number;
+  input_limit_tokens: number | null;
+  output_reserved_tokens: number | null;
+  system_prompt: ContextBreakdownPart;
+  tool_schemas: ContextBreakdownPart;
+  history_and_tools: ContextBreakdownPart;
+  current_input: ContextBreakdownPart;
+  attachments: ContextBreakdownPart;
+  images: ContextBreakdownPart;
+}
+
+export interface TurnUsageMetrics {
+  model_code?: string;
+  model_display_name?: string;
+  thinking_mode?: string;
+  duration_ms?: number;
+  ttft_ms?: number | null;
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+  is_estimated?: boolean;
+  llm_requests?: number;
+  tool_calls?: number;
+  subagent_count?: number;
+  context_breakdown?: ContextBreakdown | null;
+}
+
+export interface SessionMetrics {
+  turn_count: number;
+  total_duration_ms: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_tokens: number;
+}
+
+export interface SkillSummaryItem {
+  skill_uid: string;
+  code: string;
+  name: string;
+  description: string | null;
+  is_enabled: boolean;
+}
+
+export interface McpSummaryItem {
+  mcp_uid: string;
+  code: string;
+  name: string;
+  transport_type: string;
+  is_enabled: boolean;
+}
+
+export interface KbSummaryItem {
+  kb_uid: string;
+  code: string;
+  name: string;
+  description: string | null;
+  is_enabled: boolean;
+}
+
+export interface MessageFeedback {
+  rating: "like" | "dislike";
+  tags?: string[];
+  reason?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SessionMessageItem {
+  message_uid: string;
+  run_uid: string | null;
+  root_run_uid: string | null;
+  seq: number;
+  role: string;
+  state: string;
+  content_text: string | null;
+  reasoning_text: string | null;
+  repair_action: string | null;
+  token_usage?: TurnUsageMetrics | null;
+  feedback?: MessageFeedback | null;
+  create_time: string | null;
+}
+
+export interface SessionDetail extends SessionItem {
+  metrics?: SessionMetrics;
+  messages: SessionMessageItem[];
+  artifacts: ArtifactMeta[];
+  pending_interrupts: InterruptItem[];
+  plans: Record<string, { run_uid: string; agent_name: string; tasks: PlanTaskItem[] }>;
+}
+
+export interface RunSummaryItem {
+  run_uid: string;
+  session_uid: string;
+  root_run_uid: string;
+  parent_run_uid: string | null;
+  agent_uid: string;
+  agent_name: string;
+  run_kind: string;
+  depth: number;
+  trigger_type: string;
+  state: string;
+  thinking_mode: string;
+  output_summary: string | null;
+  failure_code: string | null;
+  error_message: string | null;
+  step_count: number;
+  started_at: string | null;
+  finished_at: string | null;
+  create_time: string | null;
+}
+
+export interface RunToolInvocationItem {
+  invocation_uid: string;
+  tool_call_id: string | null;
+  run_uid: string;
+  tool_name: string;
+  tool_source: string;
+  state: string;
+  arguments_json: Record<string, unknown>;
+  result_preview: string | null;
+  duration_ms: number | null;
+  error_message: string | null;
+}
+
+export interface RunTreeDetail {
+  root_run_uid: string;
+  session_uid: string;
+  runs: RunSummaryItem[];
+  plan_tasks: PlanTaskItem[];
+  tool_invocations: RunToolInvocationItem[];
+  artifacts: ArtifactMeta[];
+}

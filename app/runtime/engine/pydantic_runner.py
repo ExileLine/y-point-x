@@ -1,0 +1,1877 @@
+# @Time    : 2026-12-10 16:12:00
+# @Author  : yangyuexiong
+# @File    : pydantic_runner.py
+
+import asyncio
+import json
+import time
+from typing import Any
+
+import shortuuid
+from loguru import logger
+from sqlalchemy import select
+
+from app.core.enums import (
+    ArtifactKind,
+    InterruptKind,
+    InterruptState,
+    MessageRole,
+    MessageState,
+    MessageVisibility,
+    ModelProviderType,
+    PlanTaskState,
+    RunFailureCode,
+    RunKind,
+    RunState,
+    RunTriggerType,
+    ThinkingMode,
+    ToolInvocationState,
+    ToolSourceType,
+)
+from app.db.session import AsyncSessionLocal
+from app.models.base import shanghai_now
+from app.models.runs.agent_run import AgentRun
+from app.models.runs.run_interrupt import RunInterrupt
+from app.models.runs.run_tool_invocation import RunToolInvocation
+from app.models.sessions.agent_session import AgentSession
+from app.models.sessions.session_message import SessionMessage
+from app.runtime.engine.agent_factory import (
+    build_pydantic_ai_model,
+    close_pydantic_ai_model,
+    compose_system_instructions,
+    resolve_provider_credentials,
+    resolve_provider_runtime_config,
+)
+from app.runtime.engine.subagent_matcher import load_available_subagents, match_subagents_for_message
+from app.runtime.events import ag_ui_mapper
+from app.runtime.events.event_bus import run_event_bus
+from app.runtime.executor.run_executor import run_executor
+from app.runtime.harness.artifact_toolset import create_run_artifact
+from app.runtime.harness.planning_toolset import create_plan_tasks, update_plan_task
+from app.runtime.recovery.history_repair import repair_session_history
+from app.services.agents.agent_service import build_agent_config_snapshot
+
+
+async def _emit_text_chunks(
+    *,
+    session_uid: str,
+    root_run_uid: str,
+    run_uid: str,
+    message_id: str,
+    text: str,
+    is_reasoning: bool,
+    subagent_run_id: str | None = None,
+    chunk_size: int = 24,
+    delay: float = 0.015,
+) -> None:
+    """按块流式推送文本或思考内容事件。"""
+    if is_reasoning:
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.reasoning_start(message_id, subagent_run_id=subagent_run_id),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.reasoning_message_start(message_id, subagent_run_id=subagent_run_id),
+        )
+    else:
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.text_message_start(message_id, subagent_run_id=subagent_run_id),
+        )
+
+    for idx in range(0, len(text), chunk_size):
+        if run_executor.is_cancelled(root_run_uid):
+            raise asyncio.CancelledError()
+        piece = text[idx : idx + chunk_size]
+        ev = (
+            ag_ui_mapper.reasoning_message_content(message_id, piece, subagent_run_id=subagent_run_id)
+            if is_reasoning
+            else ag_ui_mapper.text_message_content(message_id, piece, subagent_run_id=subagent_run_id)
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ev,
+        )
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+    if is_reasoning:
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.reasoning_message_end(message_id, subagent_run_id=subagent_run_id),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.reasoning_end(message_id, subagent_run_id=subagent_run_id),
+        )
+    else:
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.text_message_end(message_id, subagent_run_id=subagent_run_id),
+        )
+
+
+async def _record_tool_call_and_emit(
+    *,
+    session_uid: str,
+    root_run_uid: str,
+    run_uid: str,
+    message_uid: str,
+    tool_name: str,
+    tool_source: ToolSourceType,
+    arguments: dict[str, Any],
+    result_data: dict[str, Any],
+    subagent_run_id: str | None = None,
+) -> tuple[str, str]:
+    """执行工具审计落库并按标准 AG-UI 顺序推送 TOOL_CALL_* 事件。"""
+    tool_call_id = f"call_{shortuuid.uuid()[:12]}"
+    invocation_uid = f"inv_{shortuuid.uuid()[:12]}"
+    args_str = json.dumps(arguments, ensure_ascii=False)
+    result_str = json.dumps(result_data, ensure_ascii=False)
+    started = shanghai_now(naive=True)
+    t0 = time.perf_counter()
+
+    await run_event_bus.publish(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        payload=ag_ui_mapper.tool_call_start(tool_call_id, tool_name, message_uid, subagent_run_id=subagent_run_id),
+    )
+    await run_event_bus.publish(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        payload=ag_ui_mapper.tool_call_args(tool_call_id, args_str, subagent_run_id=subagent_run_id),
+    )
+    await run_event_bus.publish(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        payload=ag_ui_mapper.tool_call_end(tool_call_id, subagent_run_id=subagent_run_id),
+    )
+    await asyncio.sleep(0.05)
+
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    finished = shanghai_now(naive=True)
+
+    async with AsyncSessionLocal() as db:
+        db.add(
+            RunToolInvocation(
+                invocation_uid=invocation_uid,
+                tool_call_id=tool_call_id,
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                message_uid=message_uid,
+                tool_name=tool_name,
+                tool_source=tool_source.value,
+                state=ToolInvocationState.COMPLETED,
+                requires_approval=False,
+                arguments_json=arguments,
+                result_json=result_data,
+                result_preview=result_str[:500],
+                duration_ms=duration_ms,
+                started_at=started,
+                finished_at=finished,
+            )
+        )
+        await db.commit()
+
+    tool_msg_id = f"msg_{shortuuid.uuid()[:12]}"
+    await run_event_bus.publish(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        payload=ag_ui_mapper.tool_call_result(tool_msg_id, tool_call_id, result_str, subagent_run_id=subagent_run_id),
+    )
+    return tool_call_id, invocation_uid
+
+
+def _estimate_bytes(text: str) -> int:
+    """计算文本的 UTF-8 字节长度。"""
+    if not text:
+        return 0
+    return len(text.encode("utf-8"))
+
+
+def _estimate_tokens(text: str) -> int:
+    """中英混合文本的轻量 Token 估算器（CJK 约 0.68 token/字，ASCII 约 0.25 token/字符）。"""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef")
+    other = len(text) - cjk
+    est = int(round(cjk * 0.68 + other * 0.25))
+    return max(1, est)
+
+
+def _build_context_breakdown(
+    *,
+    snapshot: dict[str, Any],
+    instructions: str,
+    user_prompt: str,
+    history_messages: list[SessionMessage],
+    tool_result_texts: list[str],
+    delegation_enabled: bool,
+) -> dict[str, Any]:
+    """按系统提示、工具 Schema、历史及工具结果、当前输入、附件与图片预留拆解请求构成。"""
+    model_cfg = snapshot.get("model") or {}
+    builtin_schemas: list[dict[str, Any]] = [
+        {
+            "name": "create_plan",
+            "description": "先拆解当前任务为清晰步骤清单并实时展示给用户",
+            "parameters": {"titles": ["string"]},
+        },
+        {
+            "name": "mark_task_progress",
+            "description": "更新指定任务拆解项的状态与进度",
+            "parameters": {"task_uid": "string", "state": "string", "progress_percent": "integer"},
+        },
+        {
+            "name": "save_artifact",
+            "description": "将报告、代码或结构化文档保存为可预览产物",
+            "parameters": {"name": "string", "content": "string", "kind": "string"},
+        },
+    ]
+    if delegation_enabled:
+        builtin_schemas.extend(
+            [
+                {
+                    "name": "discover_subagents",
+                    "description": "按任务关键词动态搜索全平台可用子 Agent",
+                    "parameters": {"query": "string"},
+                },
+                {
+                    "name": "delegate_subagent",
+                    "description": "按子 Agent 编码或名称动态委派专业子 Agent 执行独立子任务",
+                    "parameters": {"agent_code": "string", "task": "string"},
+                },
+            ]
+        )
+    bound_tools = snapshot.get("tools") or []
+    all_tool_schemas = builtin_schemas + [
+        {
+            "name": t.get("code") or t.get("name"),
+            "description": t.get("description") or "",
+            "parameters": t.get("input_schema_json") or {},
+        }
+        for t in bound_tools
+    ]
+    tool_schema_str = json.dumps(all_tool_schemas, ensure_ascii=False)
+
+    history_chunks: list[str] = []
+    for m in history_messages[:-1]:
+        if m.content_text:
+            history_chunks.append(m.content_text)
+    history_chunks.extend(t for t in tool_result_texts if t)
+    history_text = "\n".join(history_chunks)
+
+    sys_bytes = _estimate_bytes(instructions)
+    sys_tokens = _estimate_tokens(instructions)
+    tool_bytes = _estimate_bytes(tool_schema_str)
+    tool_tokens = _estimate_tokens(tool_schema_str)
+    hist_bytes = _estimate_bytes(history_text)
+    hist_tokens = _estimate_tokens(history_text)
+    input_bytes = _estimate_bytes(user_prompt)
+    input_tokens = _estimate_tokens(user_prompt)
+
+    return {
+        "total_request_bytes": sys_bytes + tool_bytes + hist_bytes + input_bytes,
+        "input_limit_tokens": None,
+        "output_reserved_tokens": model_cfg.get("max_output_tokens"),
+        "system_prompt": {"tokens": sys_tokens, "bytes": sys_bytes},
+        "tool_schemas": {"tokens": tool_tokens, "bytes": tool_bytes, "count": len(all_tool_schemas)},
+        "history_and_tools": {"tokens": hist_tokens, "bytes": hist_bytes},
+        "current_input": {"tokens": input_tokens, "bytes": input_bytes},
+        "attachments": {"tokens": 0, "bytes": 0, "count": 0},
+        "images": {"tokens": 0, "bytes": 0, "count": 0},
+    }
+
+
+async def _append_message(
+    *,
+    session_uid: str,
+    root_run_uid: str,
+    run_uid: str,
+    role: MessageRole,
+    visibility: MessageVisibility,
+    content_text: str | None,
+    reasoning_text: str | None = None,
+    parts_json: list[dict[str, Any]] | None = None,
+    state: MessageState = MessageState.COMPLETED,
+    message_uid: str | None = None,
+    token_usage_json: dict[str, Any] | None = None,
+) -> str:
+    """持久化会话消息并自增会话消息序号。"""
+    uid = message_uid or f"msg_{shortuuid.uuid()[:16]}"
+    async with AsyncSessionLocal() as db:
+        sess = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+        next_seq = (sess.last_message_seq + 1) if sess else 1
+        if sess:
+            sess.last_message_seq = next_seq
+        db.add(
+            SessionMessage(
+                message_uid=uid,
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                seq=next_seq,
+                role=role.value,
+                state=state.value,
+                visibility=visibility.value,
+                content_text=content_text,
+                reasoning_text=reasoning_text,
+                parts_json=parts_json or [],
+                token_usage_json=token_usage_json or {},
+            )
+        )
+        await db.commit()
+    return uid
+
+
+async def _spawn_and_run_subagent(
+    *,
+    session_uid: str,
+    root_run_uid: str,
+    parent_run_uid: str,
+    parent_tool_call_id: str,
+    parent_depth: int,
+    max_depth: int,
+    subagent_spec: dict[str, Any],
+    task_prompt: str,
+    thinking_mode: str,
+    ancestor_agent_uids: set[str] | None = None,
+    subagent_semaphore: asyncio.Semaphore | None = None,
+) -> dict[str, Any]:
+    """创建子 Agent Run 并递归执行同构流程（拆解任务、思考、调工具、产产物），将事件透传至主 SSE 流。"""
+    if parent_depth + 1 > max_depth:
+        return {
+            "ok": False,
+            "error": f"已达到最大递归委派深度 {max_depth}",
+        }
+
+    child_agent_uid = subagent_spec["agent_uid"]
+    ancestors = set(ancestor_agent_uids or set())
+    if child_agent_uid in ancestors:
+        return {
+            "ok": False,
+            "error": f"检测到循环委派（{child_agent_uid} 已在当前调用链中），请直接完成当前子任务。",
+        }
+
+    next_ancestors = ancestors | {child_agent_uid}
+    child_run_uid = f"run_{shortuuid.uuid()[:16]}"
+    async with AsyncSessionLocal() as db:
+        child_snapshot = await build_agent_config_snapshot(
+            db,
+            child_agent_uid,
+            user_message=task_prompt,
+            exclude_agent_uids=next_ancestors,
+        )
+        child_name = child_snapshot["agent"]["name"]
+        child_run = AgentRun(
+            run_uid=child_run_uid,
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            parent_run_uid=parent_run_uid,
+            parent_tool_call_id=parent_tool_call_id,
+            agent_uid=child_agent_uid,
+            agent_name=child_name,
+            run_kind=RunKind.SUBAGENT,
+            depth=parent_depth + 1,
+            trigger_type=RunTriggerType.SUBAGENT_DELEGATION,
+            state=RunState.RUNNING,
+            thinking_mode=thinking_mode,
+            input_payload_json={
+                "task": task_prompt,
+            },
+            agent_config_snapshot_json=child_snapshot,
+            started_at=shanghai_now(naive=True),
+        )
+        db.add(child_run)
+        await db.commit()
+
+    await run_event_bus.publish(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=child_run_uid,
+        payload=ag_ui_mapper.subagent_started(
+            subagent_run_id=child_run_uid,
+            parent_run_id=parent_run_uid,
+            parent_tool_call_id=parent_tool_call_id,
+            agent_uid=child_agent_uid,
+            agent_name=child_name,
+            depth=parent_depth + 1,
+            task=task_prompt,
+        ),
+    )
+
+    sem = subagent_semaphore or asyncio.Semaphore(3)
+    try:
+        async with sem:
+            summary, artifact_uids = await _execute_single_agent_turn(
+                run_uid=child_run_uid,
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                snapshot=child_snapshot,
+                user_prompt=task_prompt,
+                thinking_mode=thinking_mode,
+                depth=parent_depth + 1,
+                is_subagent=True,
+                history_messages=[],
+                ancestor_agent_uids=next_ancestors,
+                subagent_semaphore=sem,
+            )
+        async with AsyncSessionLocal() as db:
+            row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == child_run_uid))).scalars().first()
+            if row:
+                row.state = RunState.COMPLETED
+                row.output_summary = summary
+                row.finished_at = shanghai_now(naive=True)
+                await db.commit()
+
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=child_run_uid,
+            payload=ag_ui_mapper.subagent_finished(
+                subagent_run_id=child_run_uid,
+                parent_run_id=parent_run_uid,
+                summary=summary,
+                outcome="completed",
+            ),
+        )
+        return {
+            "ok": True,
+            "subagent_run_uid": child_run_uid,
+            "agent_name": child_name,
+            "summary": summary,
+            "artifact_uids": artifact_uids,
+        }
+    except Exception as exc:
+        safe_reason, error_detail = _extract_error_details(exc, child_snapshot)
+        err_msg = f"子 Agent {child_name} 执行异常：{safe_reason}"
+        async with AsyncSessionLocal() as db:
+            row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == child_run_uid))).scalars().first()
+            if row:
+                row.state = RunState.FAILED
+                row.failure_code = RunFailureCode.TOOL_TIMEOUT if _is_timeout_error(exc) else RunFailureCode.SUBAGENT_FAILED
+                row.error_message = err_msg[:1000]
+                row.error_detail_json = error_detail
+                row.finished_at = shanghai_now(naive=True)
+                await db.commit()
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=child_run_uid,
+            payload=ag_ui_mapper.subagent_error(
+                subagent_run_id=child_run_uid,
+                parent_run_id=parent_run_uid,
+                message=err_msg,
+                code=RunFailureCode.TOOL_TIMEOUT if _is_timeout_error(exc) else RunFailureCode.SUBAGENT_FAILED,
+            ),
+        )
+        return {
+            "ok": False,
+            "subagent_run_uid": child_run_uid,
+            "agent_name": child_name,
+            "error": err_msg,
+        }
+
+
+async def _execute_demo_pipeline(
+    *,
+    run_uid: str,
+    session_uid: str,
+    root_run_uid: str,
+    snapshot: dict[str, Any],
+    user_prompt: str,
+    thinking_mode: str,
+    depth: int,
+    is_subagent: bool,
+    resume_entries: list[dict[str, Any]] | None = None,
+    history_messages: list[SessionMessage] | None = None,
+    usage_sink: dict[str, Any] | None = None,
+) -> tuple[str, list[str], bool]:
+    """本地演示模式执行链路：真实走完任务拆解、思考流、工具调用、子 Agent 递归协同、审批中断与失败恢复。"""
+    turn_t0 = time.perf_counter()
+    agent_name = snapshot["agent"]["name"]
+    subagent_run_id = run_uid if is_subagent else None
+    runtime_settings = snapshot.get("runtime_settings") or {}
+    show_thinking = thinking_mode != ThinkingMode.DISABLED
+    artifact_uids: list[str] = []
+    assistant_msg_uid = f"msg_{shortuuid.uuid()[:16]}"
+
+    await run_event_bus.publish(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        payload=ag_ui_mapper.step_started(f"{snapshot['agent']['code']}_turn", subagent_run_id=subagent_run_id),
+    )
+
+    # 1. 处理中断恢复续跑
+    if resume_entries and not is_subagent:
+        approved = all(bool((e.get("payload") or {}).get("approved")) and e.get("status") != "cancelled" for e in resume_entries)
+        reason_text = (
+            "已收到人工审批通过信号，继续执行高风险发布报告写入步骤并整理最终总结。"
+            if approved
+            else "人工审批已拒绝高风险写入操作，改为仅输出只读方案摘要，不执行外部写入。"
+        )
+        if show_thinking:
+            await _emit_text_chunks(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                message_id=f"rsn_{shortuuid.uuid()[:12]}",
+                text=reason_text,
+                is_reasoning=True,
+                subagent_run_id=subagent_run_id,
+            )
+        final_text = (
+            "### 审批已通过，操作执行完成\n\n已按审批结果完成报告写入，并同步归档了本次协同产物。你可以继续提出下一步指令。"
+            if approved
+            else "### 已按审批结果跳过写入操作\n\n高风险工具调用已安全取消，当前会话状态保持一致，可随时继续对话。"
+        )
+        await _emit_text_chunks(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            message_id=assistant_msg_uid,
+            text=final_text,
+            is_reasoning=False,
+            subagent_run_id=subagent_run_id,
+        )
+        await _append_message(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            role=MessageRole.ASSISTANT,
+            visibility=MessageVisibility.PUBLIC,
+            content_text=final_text,
+            reasoning_text=reason_text if show_thinking else None,
+            message_uid=assistant_msg_uid,
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.step_finished(f"{snapshot['agent']['code']}_turn", subagent_run_id=subagent_run_id),
+        )
+        return final_text, artifact_uids, False
+
+    # 2. 先拆解任务并推送进度
+    if is_subagent:
+        plan_items = [
+            {
+                "title": f"拆解子任务：{user_prompt[:28]}",
+                "state": PlanTaskState.IN_PROGRESS,
+                "progress_percent": 30,
+            },
+            {
+                "title": "调用专业工具收集事实依据",
+                "state": PlanTaskState.PENDING,
+                "progress_percent": 0,
+            },
+            {
+                "title": "提炼结构化结论并沉淀产物",
+                "state": PlanTaskState.PENDING,
+                "progress_percent": 0,
+            },
+        ]
+    else:
+        plan_items = [
+            {
+                "title": "理解目标并拆解协同步骤",
+                "state": PlanTaskState.IN_PROGRESS,
+                "progress_percent": 25,
+            },
+            {
+                "title": "检索背景信息并委派专家子 Agent",
+                "state": PlanTaskState.PENDING,
+                "progress_percent": 0,
+            },
+            {
+                "title": "汇总多方结论并输出最终方案",
+                "state": PlanTaskState.PENDING,
+                "progress_percent": 0,
+            },
+        ]
+
+    tasks = await create_plan_tasks(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        agent_name=agent_name,
+        items=plan_items,
+    )
+
+    # 3. 思考模式流式输出（展示动态子 Agent 匹配依据）
+    bound_subagents = snapshot.get("subagents") or []
+    recommended_subs = [s for s in bound_subagents if s.get("recommended")]
+    selected_subs = recommended_subs[:2] if recommended_subs else bound_subagents[:1]
+    match_hint = ""
+    if not is_subagent and selected_subs:
+        desc_parts = [
+            f"「{s.get('name', s['alias_name'])}」"
+            + (f"（{'；'.join(s['match_reasons'])}）" if s.get("match_reasons") else "（语义候选）")
+            for s in selected_subs
+        ]
+        match_hint = f" 根据用户消息动态匹配到子 Agent：{'、'.join(desc_parts)}。"
+    reasoning_text = (
+        f"[{agent_name}] 收到目标「{user_prompt[:60]}」。"
+        f"先将目标拆解为可追踪的步骤清单，随后通过工具验证依据。{match_hint}"
+    )
+    if show_thinking:
+        await _emit_text_chunks(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            message_id=f"rsn_{shortuuid.uuid()[:12]}",
+            text=reasoning_text,
+            is_reasoning=True,
+            subagent_run_id=subagent_run_id,
+        )
+
+    await update_plan_task(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        agent_name=agent_name,
+        task_uid=tasks[0]["task_uid"],
+        state=PlanTaskState.COMPLETED,
+        progress_percent=100,
+    )
+    await update_plan_task(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        agent_name=agent_name,
+        task_uid=tasks[1]["task_uid"],
+        state=PlanTaskState.IN_PROGRESS,
+        progress_percent=40,
+    )
+
+    # 4. 模拟失败场景（用于测试失败后悬空 tool_call 修复与继续对话）
+    lower_prompt = user_prompt.lower()
+    if not is_subagent and ("模拟失败" in user_prompt or "simulate fail" in lower_prompt):
+        dangling_call_id = f"call_{shortuuid.uuid()[:12]}"
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_start(dangling_call_id, "web_search", assistant_msg_uid),
+        )
+        await _append_message(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            role=MessageRole.ASSISTANT,
+            visibility=MessageVisibility.PUBLIC,
+            content_text="正在调用外部检索工具获取数据...",
+            reasoning_text=reasoning_text if show_thinking else None,
+            parts_json=[
+                {
+                    "type": "tool_call",
+                    "tool_call_id": dangling_call_id,
+                    "tool_name": "web_search",
+                    "arguments": {"query": user_prompt},
+                },
+            ],
+            state=MessageState.INCOMPLETE,
+            message_uid=assistant_msg_uid,
+        )
+        await update_plan_task(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            agent_name=agent_name,
+            task_uid=tasks[1]["task_uid"],
+            state=PlanTaskState.FAILED,
+            progress_percent=40,
+            result_summary="外部检索接口超时（模拟失败）",
+        )
+        raise TimeoutError("外部检索服务响应超时（模拟失败，可直接点击继续对话验证自动修复）")
+
+    # 5. 模拟高风险审批中断场景（触发 AG-UI waiting_resume）
+    if not is_subagent and any(k in lower_prompt for k in ("审批", "approve", "写入报告")):
+        interrupt_uid = f"int_{shortuuid.uuid()[:12]}"
+        tool_call_id = f"call_{shortuuid.uuid()[:12]}"
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_start(tool_call_id, "write_report_file", assistant_msg_uid),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_args(
+                tool_call_id,
+                json.dumps({"target": "release_report.md", "summary": user_prompt[:80]}, ensure_ascii=False),
+            ),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.tool_call_end(tool_call_id),
+        )
+        async with AsyncSessionLocal() as db:
+            db.add(
+                RunInterrupt(
+                    interrupt_uid=interrupt_uid,
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    tool_call_id=tool_call_id,
+                    kind=InterruptKind.TOOL_APPROVAL,
+                    state=InterruptState.PENDING,
+                    title="高风险工具调用审批：write_report_file",
+                    prompt_text="该工具将写入外部发布报告文件，请确认是否批准执行。",
+                    request_payload_json={
+                        "tool_name": "write_report_file",
+                        "arguments": {"target": "release_report.md"},
+                    },
+                    response_schema_json={
+                        "type": "object",
+                        "properties": {
+                            "approved": {"type": "boolean"},
+                            "comment": {"type": "string"},
+                        },
+                        "required": ["approved"],
+                    },
+                )
+            )
+            await db.commit()
+
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.state_delta(
+                [
+                    {
+                        "op": "add",
+                        "path": "/interrupts",
+                        "value": [
+                            {
+                                "interrupt_uid": interrupt_uid,
+                                "run_uid": run_uid,
+                                "tool_call_id": tool_call_id,
+                                "kind": InterruptKind.TOOL_APPROVAL,
+                                "state": InterruptState.PENDING,
+                                "title": "高风险工具调用审批：write_report_file",
+                                "prompt_text": "该工具将写入外部发布报告文件，请确认是否批准执行。",
+                            },
+                        ],
+                    },
+                ]
+            ),
+        )
+        return "等待人工审批后继续执行", artifact_uids, True
+
+    # 6. 调用工具（主或子 Agent 均执行）
+    tool_name = "web_search" if not is_subagent or "research" in snapshot["agent"]["code"] else "data_query"
+    tool_call_id, _ = await _record_tool_call_and_emit(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        message_uid=assistant_msg_uid,
+        tool_name=tool_name,
+        tool_source=ToolSourceType.BUILTIN_HARNESS,
+        arguments={"query": user_prompt[:120]},
+        result_data={
+            "hits": 3,
+            "highlights": [
+                f"{agent_name} 已完成与「{user_prompt[:24]}」相关的关键资料检索",
+                "已验证核心方案可行性与实施路径",
+            ],
+        },
+        subagent_run_id=subagent_run_id,
+    )
+
+    # 7. 若为主 Agent 且动态匹配到可用子 Agent，递归委派子 Agent（同构执行）
+    subagent_results: list[dict[str, Any]] = []
+    max_depth = int(runtime_settings.get("max_subagent_depth", 3))
+    if not is_subagent and runtime_settings.get("enable_subagent_delegation", True) and selected_subs:
+        for sub_spec in selected_subs:
+            delegate_call_id = f"call_{shortuuid.uuid()[:12]}"
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.tool_call_start(delegate_call_id, "delegate_subagent", assistant_msg_uid),
+            )
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.tool_call_args(
+                    delegate_call_id,
+                    json.dumps(
+                        {
+                            "subagent": sub_spec["alias_name"],
+                            "task": f"围绕「{user_prompt[:50]}」完成{sub_spec['name']}视角分析",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            )
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.tool_call_end(delegate_call_id),
+            )
+            sub_res = await _spawn_and_run_subagent(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                parent_run_uid=run_uid,
+                parent_tool_call_id=delegate_call_id,
+                parent_depth=depth,
+                max_depth=max_depth,
+                subagent_spec=sub_spec,
+                task_prompt=f"围绕「{user_prompt[:50]}」完成{sub_spec['name']}视角分析",
+                thinking_mode=thinking_mode,
+            )
+            subagent_results.append(sub_res)
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.tool_call_result(
+                    f"msg_{shortuuid.uuid()[:12]}",
+                    delegate_call_id,
+                    json.dumps(sub_res, ensure_ascii=False),
+                ),
+            )
+
+    await update_plan_task(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        agent_name=agent_name,
+        task_uid=tasks[1]["task_uid"],
+        state=PlanTaskState.COMPLETED,
+        progress_percent=100,
+    )
+    await update_plan_task(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        agent_name=agent_name,
+        task_uid=tasks[2]["task_uid"],
+        state=PlanTaskState.IN_PROGRESS,
+        progress_percent=70,
+    )
+
+    # 8. 产出结构化产物（Artifact）
+    if is_subagent:
+        art = await create_run_artifact(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            name=f"{snapshot['agent']['code']}_brief.md",
+            content_text=(
+                f"# {agent_name} 协同产出\n\n"
+                f"- **子任务目标**：{user_prompt}\n"
+                f"- **工具调用**：`{tool_name}`（已完成）\n"
+                f"- **核心结论**：已完成多维度分析并验证关键约束，建议主 Agent 结合其余子 Agent 结论综合输出。\n"
+            ),
+            kind=ArtifactKind.MARKDOWN,
+            mime_type="text/markdown",
+            message_uid=assistant_msg_uid,
+        )
+        artifact_uids.append(art["artifact_uid"])
+        final_text = f"{agent_name} 已完成子任务拆解、工具核验与结论沉淀（产物 `{art['name']}`）。"
+    else:
+        sub_lines = "\n".join(
+            f"- **{r.get('agent_name', '子 Agent')}**（`{r.get('subagent_run_uid', '-')}`）：{r.get('summary') or r.get('error')}"
+            for r in subagent_results
+        )
+        final_text = (
+            f"### 协同结论\n\n"
+            f"已围绕你的请求 **「{user_prompt[:80]}」** 完成任务拆解、工具核验与多 Agent 协同分析：\n\n"
+            f"{sub_lines or '- 已由当前主 Agent 独立完成分析。'}\n\n"
+            f"#### 下一步建议\n"
+            f"1. 如需切换真实大模型，可在左侧 **模型管理** 中配置 OpenAI / Anthropic / Gemini / DeepSeek 供应商与 API Key。\n"
+            f"2. 发送包含「**审批**」的消息可体验 AG-UI 高风险工具审批暂停与 `resume` 恢复。\n"
+            f"3. 发送包含「**模拟失败**」的消息可体验失败后悬空 `tool_call` 自动修复与继续对话。"
+        )
+        art = await create_run_artifact(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            name="final_summary.md",
+            content_text=final_text,
+            kind=ArtifactKind.MARKDOWN,
+            mime_type="text/markdown",
+            message_uid=assistant_msg_uid,
+        )
+        artifact_uids.append(art["artifact_uid"])
+
+    await _emit_text_chunks(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        message_id=assistant_msg_uid,
+        text=final_text,
+        is_reasoning=False,
+        subagent_run_id=subagent_run_id,
+    )
+
+    await update_plan_task(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        agent_name=agent_name,
+        task_uid=tasks[2]["task_uid"],
+        state=PlanTaskState.COMPLETED,
+        progress_percent=100,
+    )
+
+    model_cfg = snapshot.get("model") or {}
+    demo_instructions = compose_system_instructions(snapshot, is_subagent=is_subagent)
+    demo_breakdown = _build_context_breakdown(
+        snapshot=snapshot,
+        instructions=demo_instructions,
+        user_prompt=user_prompt,
+        history_messages=history_messages or [],
+        tool_result_texts=[],
+        delegation_enabled=bool(runtime_settings.get("enable_subagent_delegation", True) and not is_subagent),
+    )
+    est_in = (
+        demo_breakdown["system_prompt"]["tokens"]
+        + demo_breakdown["tool_schemas"]["tokens"]
+        + demo_breakdown["history_and_tools"]["tokens"]
+        + demo_breakdown["current_input"]["tokens"]
+    )
+    est_out = _estimate_tokens(final_text) + (_estimate_tokens(reasoning_text) if show_thinking else 0)
+    demo_usage = {
+        "model_code": model_cfg.get("model_code") or "yp-demo-multi-agent",
+        "model_display_name": model_cfg.get("display_name") or model_cfg.get("model_code") or "Y-Point Demo",
+        "thinking_mode": thinking_mode,
+        "duration_ms": max(1, int((time.perf_counter() - turn_t0) * 1000)),
+        "ttft_ms": 60,
+        "input_tokens": est_in,
+        "output_tokens": est_out,
+        "total_tokens": est_in + est_out,
+        "is_estimated": True,
+        "llm_requests": 1,
+        "tool_calls": 1 + len(subagent_results),
+        "subagent_count": len(subagent_results),
+        "context_breakdown": demo_breakdown,
+    }
+    if usage_sink is not None:
+        usage_sink.update(demo_usage)
+
+    await _append_message(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        role=MessageRole.ASSISTANT,
+        visibility=MessageVisibility.INTERNAL if is_subagent else MessageVisibility.PUBLIC,
+        content_text=final_text,
+        reasoning_text=reasoning_text if show_thinking else None,
+        parts_json=[
+            {
+                "type": "tool_call",
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+            },
+            {
+                "type": "tool_return",
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": "ok",
+            },
+            {
+                "type": "text",
+                "content": final_text,
+            },
+        ],
+        message_uid=assistant_msg_uid,
+        token_usage_json=demo_usage,
+    )
+
+    await run_event_bus.publish(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        payload=ag_ui_mapper.step_finished(f"{snapshot['agent']['code']}_turn", subagent_run_id=subagent_run_id),
+    )
+    return final_text, artifact_uids, False
+
+
+_TIMEOUT_ERROR_NAMES = frozenset(
+    {
+        "ModelTimeoutError",
+        "APITimeoutError",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "PoolTimeout",
+    }
+)
+
+_TRANSIENT_CONNECTION_ERROR_NAMES = frozenset(
+    {
+        "ModelConnectionError",
+        "ModelTimeoutError",
+        "APIConnectionError",
+        "APITimeoutError",
+        "RemoteProtocolError",
+        "ConnectError",
+        "ConnectTimeout",
+        "ReadError",
+        "WriteError",
+        "ReadTimeout",
+        "PoolTimeout",
+        "EndOfStream",
+        "ClosedResourceError",
+    }
+)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """判断异常或其根因链是否属于请求超时。"""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < 6:
+        seen.add(id(cur))
+        if isinstance(cur, TimeoutError) or type(cur).__name__ in _TIMEOUT_ERROR_NAMES:
+            return True
+        cur = cur.__cause__ or cur.__context__
+        depth += 1
+    return False
+
+
+def _is_transient_connection_error(exc: BaseException) -> bool:
+    """判断异常或其根因链是否属于瞬时网络连接/超时中断。"""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < 6:
+        seen.add(id(cur))
+        if isinstance(cur, (TimeoutError, ConnectionError)) or type(cur).__name__ in _TRANSIENT_CONNECTION_ERROR_NAMES:
+            return True
+        cur = cur.__cause__ or cur.__context__
+        depth += 1
+    return False
+
+
+def _extract_error_details(exc: BaseException, snapshot: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """提取异常根因链并生成面向用户的可读错误消息与结构化诊断详情（不含密钥）。"""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    root_cause: BaseException = exc
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < 6:
+        seen.add(id(cur))
+        root_cause = cur
+        cur = cur.__cause__ or cur.__context__
+        depth += 1
+
+    model_cfg = snapshot.get("model") or {}
+    cause_type = type(root_cause).__name__
+    cause_msg = str(root_cause).strip()[:300]
+    detail: dict[str, Any] = {
+        "error_type": type(exc).__name__,
+        "error_message": str(exc).strip()[:300],
+        "cause_type": cause_type,
+        "cause_message": cause_msg,
+        "provider_code": model_cfg.get("provider_code"),
+        "provider_type": model_cfg.get("provider_type"),
+        "base_url": model_cfg.get("base_url"),
+        "model_code": model_cfg.get("model_code"),
+    }
+
+    if _is_transient_connection_error(exc):
+        cause_hint = f"{cause_type}: {cause_msg}" if cause_msg and cause_msg != str(exc).strip() else cause_type
+        base_url = model_cfg.get("base_url")
+        endpoint_hint = f"（上游 {base_url}）" if base_url else ""
+        msg = f"模型上游连接中断（{cause_hint}）{endpoint_hint}，请检查模型网关状态或点击「继续对话」重试。"
+        return msg[:500], detail
+
+    safe_msg = str(exc).strip()[:500] or "运行过程中发生异常，可重试或继续对话"
+    return safe_msg, detail
+
+
+def _build_pydantic_history(history_messages: list[SessionMessage]) -> list[Any]:
+    """将历史会话消息规整为严格交替的 ModelRequest / ModelResponse，避免连续 user 消息触发上游模板异常。"""
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+
+    pydantic_history: list[Any] = []
+    for m in history_messages[:-1]:
+        content = (m.content_text or "").strip()
+        if not content:
+            continue
+        if m.role == MessageRole.USER:
+            if pydantic_history and isinstance(pydantic_history[-1], ModelRequest):
+                prev_part = pydantic_history[-1].parts[-1]
+                if isinstance(prev_part, UserPromptPart) and isinstance(prev_part.content, str):
+                    pydantic_history[-1] = ModelRequest(parts=[UserPromptPart(content=f"{prev_part.content}\n\n{content}")])
+                    continue
+            pydantic_history.append(ModelRequest(parts=[UserPromptPart(content=content)]))
+        elif m.role == MessageRole.ASSISTANT:
+            if pydantic_history and isinstance(pydantic_history[-1], ModelResponse):
+                prev_part = pydantic_history[-1].parts[-1]
+                if isinstance(prev_part, TextPart):
+                    pydantic_history[-1] = ModelResponse(parts=[TextPart(content=f"{prev_part.content}\n\n{content}")])
+                    continue
+            pydantic_history.append(ModelResponse(parts=[TextPart(content=content)]))
+
+    if pydantic_history and isinstance(pydantic_history[-1], ModelRequest):
+        pydantic_history.append(
+            ModelResponse(parts=[TextPart(content="（前次运行在生成回复时中断，请结合上下文继续处理用户的最新请求。）")])
+        )
+    return pydantic_history
+
+
+async def _execute_real_pydantic_ai(
+    *,
+    run_uid: str,
+    session_uid: str,
+    root_run_uid: str,
+    snapshot: dict[str, Any],
+    user_prompt: str,
+    thinking_mode: str,
+    depth: int,
+    is_subagent: bool,
+    history_messages: list[SessionMessage],
+    ancestor_agent_uids: set[str] | None = None,
+    subagent_semaphore: asyncio.Semaphore | None = None,
+    usage_sink: dict[str, Any] | None = None,
+) -> tuple[str, list[str], bool]:
+    """使用真实 PydanticAI Agent 执行流式推理、思考、任务拆解工具与子 Agent 委派。"""
+    turn_t0 = time.perf_counter()
+    first_token_t: float | None = None
+    captured_usage: dict[str, int] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "tool_calls": 0,
+    }
+    subagent_invoked_count = 0
+    from pydantic_ai import Agent, AgentRunResultEvent
+    from pydantic_ai.messages import (
+        FunctionToolCallEvent,
+        FunctionToolResultEvent,
+        PartDeltaEvent,
+        PartStartEvent,
+        TextPart,
+        TextPartDelta,
+        ThinkingPart,
+        ThinkingPartDelta,
+    )
+
+    model_cfg = snapshot["model"]
+    provider_uid = model_cfg.get("provider_uid") or ""
+    provider_cfg = await resolve_provider_runtime_config(provider_uid)
+    api_key, base_url, provider_type = await resolve_provider_credentials(provider_uid)
+    allow_keyless = provider_type == ModelProviderType.OPENAI_COMPATIBLE and bool(base_url)
+    if not api_key and not allow_keyless:
+        raise ValueError("所选模型供应商尚未配置 API Key，请在「模型管理」页面填写或切换本地演示模型。")
+
+    instructions = compose_system_instructions(snapshot, is_subagent=is_subagent)
+    agent_name = snapshot["agent"]["name"]
+    current_agent_uid = snapshot["agent"]["agent_uid"]
+    chain_uids = set(ancestor_agent_uids or set()) | {current_agent_uid}
+    subagent_run_id = run_uid if is_subagent else None
+    artifact_uids: list[str] = []
+    created_artifacts_meta: list[dict[str, Any]] = []
+    completed_tool_records: list[dict[str, str]] = []
+    runtime_settings = snapshot.get("runtime_settings") or {}
+    max_depth = int(runtime_settings.get("max_subagent_depth", 3))
+    max_concurrent = min(max(int(runtime_settings.get("max_concurrent_subagents", 3)), 1), 3)
+    sem = subagent_semaphore or asyncio.Semaphore(max_concurrent)
+    bound_subagents = {s["alias_name"]: s for s in (snapshot.get("subagents") or []) if s.get("agent_uid") not in chain_uids}
+    pydantic_history = _build_pydantic_history(history_messages)
+
+    assistant_msg_uid = f"msg_{shortuuid.uuid()[:16]}"
+    reasoning_msg_uid = f"rsn_{shortuuid.uuid()[:12]}"
+    text_started = False
+    reasoning_started = False
+    text_buf: list[str] = []
+    reasoning_buf: list[str] = []
+    result_output = ""
+    tool_starts: dict[str, tuple[str, float, Any]] = {}
+
+    async def _close_open_reasoning() -> None:
+        nonlocal reasoning_started
+        if reasoning_started:
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.reasoning_message_end(reasoning_msg_uid, subagent_run_id=subagent_run_id),
+            )
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                payload=ag_ui_mapper.reasoning_end(reasoning_msg_uid, subagent_run_id=subagent_run_id),
+            )
+            reasoning_started = False
+
+    def _build_agent(model_obj: Any) -> Any:
+        ag = Agent(model=model_obj, instructions=instructions)
+
+        @ag.tool_plain
+        async def create_plan(titles: list[str]) -> str:
+            """先拆解当前任务为清晰步骤清单并实时展示给用户。"""
+            items = [{"title": t, "state": PlanTaskState.PENDING, "progress_percent": 0} for t in titles]
+            created = await create_plan_tasks(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                agent_name=agent_name,
+                items=items,
+            )
+            return json.dumps(created, ensure_ascii=False)
+
+        @ag.tool_plain
+        async def mark_task_progress(task_uid: str, state: str, progress_percent: int = 100) -> str:
+            """更新指定任务拆解项的状态（in_progress / completed / failed）与进度。"""
+            parsed = PlanTaskState(state) if state in PlanTaskState._value2member_map_ else PlanTaskState.IN_PROGRESS
+            updated = await update_plan_task(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                agent_name=agent_name,
+                task_uid=task_uid,
+                state=parsed,
+                progress_percent=progress_percent,
+            )
+            if not any(t.get("task_uid") == task_uid for t in updated):
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"未找到任务 {task_uid}，请先调用 create_plan 创建任务或使用已返回的 task_uid。",
+                        "existing_tasks": updated,
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(updated, ensure_ascii=False)
+
+        @ag.tool_plain
+        async def save_artifact(name: str, content: str, kind: str = "markdown") -> str:
+            """将报告、代码或结构化文档保存为可预览的产物（Artifact）。"""
+            art_kind = ArtifactKind(kind) if kind in ArtifactKind._value2member_map_ else ArtifactKind.MARKDOWN
+            art = await create_run_artifact(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=run_uid,
+                name=name,
+                content_text=content,
+                kind=art_kind,
+            )
+            artifact_uids.append(art["artifact_uid"])
+            created_artifacts_meta.append(art)
+            return json.dumps(art, ensure_ascii=False)
+
+        if runtime_settings.get("enable_subagent_delegation", True) and depth < max_depth:
+            @ag.tool_plain
+            async def discover_subagents(query: str) -> str:
+                """按任务关键词动态搜索全平台可用子 Agent 及其擅长领域。"""
+                async with AsyncSessionLocal() as db:
+                    all_avail = await load_available_subagents(db, exclude_agent_uids=chain_uids)
+                routing = match_subagents_for_message(query, all_avail, max_candidates=6)
+                return json.dumps(
+                    [
+                        {
+                            "code": c["alias_name"],
+                            "name": c["name"],
+                            "description": c["delegation_description"],
+                            "tags": c.get("tags") or [],
+                            "match_reasons": c.get("match_reasons") or [],
+                        }
+                        for c in routing["matched_candidates"]
+                    ],
+                    ensure_ascii=False,
+                )
+
+            @ag.tool_plain
+            async def delegate_subagent(agent_code: str, task: str) -> str:
+                """按子 Agent 编码或名称动态委派专业子 Agent 执行独立子任务并返回汇总结果。"""
+                spec = bound_subagents.get(agent_code)
+                if not spec:
+                    for candidate in bound_subagents.values():
+                        if candidate.get("agent_uid") == agent_code or candidate.get("name") == agent_code:
+                            spec = candidate
+                            break
+                if not spec:
+                    async with AsyncSessionLocal() as db:
+                        all_avail = await load_available_subagents(db, exclude_agent_uids=chain_uids)
+                    for candidate in all_avail:
+                        if agent_code in {candidate["alias_name"], candidate["agent_uid"], candidate["name"]}:
+                            spec = candidate
+                            break
+                if not spec:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"未找到可用的子 Agent: {agent_code}（或该 Agent 已在当前调用链中），请直接完成当前任务或先调用 discover_subagents。",
+                        },
+                        ensure_ascii=False,
+                    )
+                nonlocal subagent_invoked_count
+                subagent_invoked_count += 1
+                res = await _spawn_and_run_subagent(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    parent_run_uid=run_uid,
+                    parent_tool_call_id=f"call_{shortuuid.uuid()[:12]}",
+                    parent_depth=depth,
+                    max_depth=max_depth,
+                    subagent_spec=spec,
+                    task_prompt=task,
+                    thinking_mode=thinking_mode,
+                    ancestor_agent_uids=chain_uids,
+                    subagent_semaphore=sem,
+                )
+                return json.dumps(res, ensure_ascii=False)
+
+        return ag
+
+    max_stream_attempts = min(max(int(provider_cfg.get("max_retries", 2)), 1), 2) + 1
+    current_prompt = user_prompt
+
+    for attempt in range(max_stream_attempts):
+        model = build_pydantic_ai_model(
+            provider_type=provider_type,
+            model_code=model_cfg["model_code"],
+            api_key=api_key,
+            base_url=base_url,
+            provider_code=model_cfg.get("provider_code") or provider_cfg.get("provider_code"),
+            timeout_seconds=int(provider_cfg.get("timeout_seconds", 120)),
+            max_retries=int(provider_cfg.get("max_retries", 2)),
+            extra_headers=provider_cfg.get("extra_headers") or {},
+        )
+        agent = _build_agent(model)
+        try:
+            async with agent.run_stream_events(
+                current_prompt,
+                message_history=pydantic_history or None,
+            ) as events:
+                async for event in events:
+                    if run_executor.is_cancelled(root_run_uid):
+                        raise asyncio.CancelledError()
+                    if isinstance(event, PartStartEvent):
+                        if isinstance(event.part, ThinkingPart) and thinking_mode != ThinkingMode.DISABLED:
+                            if first_token_t is None and event.part.content:
+                                first_token_t = time.perf_counter()
+                            if not reasoning_started:
+                                reasoning_started = True
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.reasoning_start(reasoning_msg_uid, subagent_run_id=subagent_run_id),
+                                )
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.reasoning_message_start(reasoning_msg_uid, subagent_run_id=subagent_run_id),
+                                )
+                            if event.part.content:
+                                reasoning_buf.append(event.part.content)
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.reasoning_message_content(
+                                        reasoning_msg_uid, event.part.content, subagent_run_id=subagent_run_id
+                                    ),
+                                )
+                        elif isinstance(event.part, TextPart):
+                            if first_token_t is None and event.part.content:
+                                first_token_t = time.perf_counter()
+                            await _close_open_reasoning()
+                            if not text_started:
+                                text_started = True
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
+                                )
+                            if event.part.content:
+                                text_buf.append(event.part.content)
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.text_message_content(
+                                        assistant_msg_uid, event.part.content, subagent_run_id=subagent_run_id
+                                    ),
+                                )
+                    elif isinstance(event, PartDeltaEvent):
+                        if isinstance(event.delta, ThinkingPartDelta) and event.delta.content_delta and reasoning_started:
+                            if first_token_t is None:
+                                first_token_t = time.perf_counter()
+                            reasoning_buf.append(event.delta.content_delta)
+                            await run_event_bus.publish(
+                                session_uid=session_uid,
+                                root_run_uid=root_run_uid,
+                                run_uid=run_uid,
+                                payload=ag_ui_mapper.reasoning_message_content(
+                                    reasoning_msg_uid, event.delta.content_delta, subagent_run_id=subagent_run_id
+                                ),
+                            )
+                        elif isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
+                            if first_token_t is None:
+                                first_token_t = time.perf_counter()
+                            if not text_started:
+                                text_started = True
+                                await run_event_bus.publish(
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
+                                )
+                            text_buf.append(event.delta.content_delta)
+                            await run_event_bus.publish(
+                                session_uid=session_uid,
+                                root_run_uid=root_run_uid,
+                                run_uid=run_uid,
+                                payload=ag_ui_mapper.text_message_content(
+                                    assistant_msg_uid, event.delta.content_delta, subagent_run_id=subagent_run_id
+                                ),
+                            )
+                    elif isinstance(event, FunctionToolCallEvent):
+                        tc_id = event.part.tool_call_id
+                        tc_name = event.part.tool_name
+                        tc_args = event.part.args_as_json_str()
+                        tool_starts[tc_id] = (tc_name, time.perf_counter(), shanghai_now(naive=True))
+                        await run_event_bus.publish(
+                            session_uid=session_uid,
+                            root_run_uid=root_run_uid,
+                            run_uid=run_uid,
+                            payload=ag_ui_mapper.tool_call_start(tc_id, tc_name, assistant_msg_uid, subagent_run_id=subagent_run_id),
+                        )
+                        if tc_args:
+                            await run_event_bus.publish(
+                                session_uid=session_uid,
+                                root_run_uid=root_run_uid,
+                                run_uid=run_uid,
+                                payload=ag_ui_mapper.tool_call_args(tc_id, tc_args, subagent_run_id=subagent_run_id),
+                            )
+                        await run_event_bus.publish(
+                            session_uid=session_uid,
+                            root_run_uid=root_run_uid,
+                            run_uid=run_uid,
+                            payload=ag_ui_mapper.tool_call_end(tc_id, subagent_run_id=subagent_run_id),
+                        )
+                    elif isinstance(event, FunctionToolResultEvent):
+                        tc_id = event.part.tool_call_id
+                        raw_content = event.part.content
+                        res_str = raw_content if isinstance(raw_content, str) else json.dumps(raw_content, ensure_ascii=False, default=str)
+                        tc_name, t0, started_at = tool_starts.pop(tc_id, (event.part.tool_name, time.perf_counter(), shanghai_now(naive=True)))
+                        duration_ms = int((time.perf_counter() - t0) * 1000)
+                        completed_tool_records.append({"tool_name": tc_name, "result_preview": res_str[:240]})
+                        async with AsyncSessionLocal() as db:
+                            db.add(
+                                RunToolInvocation(
+                                    invocation_uid=f"inv_{shortuuid.uuid()[:12]}",
+                                    tool_call_id=tc_id,
+                                    session_uid=session_uid,
+                                    root_run_uid=root_run_uid,
+                                    run_uid=run_uid,
+                                    message_uid=assistant_msg_uid,
+                                    tool_name=tc_name,
+                                    tool_source=ToolSourceType.BUILTIN_HARNESS,
+                                    state=ToolInvocationState.COMPLETED,
+                                    requires_approval=False,
+                                    arguments_json={},
+                                    result_preview=res_str[:500],
+                                    duration_ms=duration_ms,
+                                    started_at=started_at,
+                                    finished_at=shanghai_now(naive=True),
+                                )
+                            )
+                            await db.commit()
+                        await run_event_bus.publish(
+                            session_uid=session_uid,
+                            root_run_uid=root_run_uid,
+                            run_uid=run_uid,
+                            payload=ag_ui_mapper.tool_call_result(
+                                f"msg_{shortuuid.uuid()[:12]}",
+                                tc_id,
+                                res_str,
+                                subagent_run_id=subagent_run_id,
+                            ),
+                        )
+                    elif isinstance(event, AgentRunResultEvent):
+                        result_output = str(event.result.output or "")
+                        raw_usage = getattr(event.result, "usage", None)
+                        if callable(raw_usage) and not hasattr(raw_usage, "input_tokens"):
+                            raw_usage = raw_usage()
+                        if raw_usage is not None:
+                            captured_usage["input_tokens"] += int(getattr(raw_usage, "input_tokens", 0) or 0)
+                            captured_usage["output_tokens"] += int(getattr(raw_usage, "output_tokens", 0) or 0)
+                            tot = int(getattr(raw_usage, "total_tokens", 0) or 0)
+                            if tot <= 0:
+                                tot = int(getattr(raw_usage, "input_tokens", 0) or 0) + int(getattr(raw_usage, "output_tokens", 0) or 0)
+                            captured_usage["total_tokens"] += tot
+                            captured_usage["requests"] += int(getattr(raw_usage, "requests", 0) or 0)
+                            captured_usage["tool_calls"] += int(getattr(raw_usage, "tool_calls", 0) or 0)
+            break
+        except Exception as exc:
+            await _close_open_reasoning()
+            can_retry = (
+                _is_transient_connection_error(exc)
+                and not _is_timeout_error(exc)
+                and not run_executor.is_cancelled(root_run_uid)
+                and attempt + 1 < max_stream_attempts
+                and not "".join(text_buf).strip()
+            )
+            if can_retry:
+                logger.warning(
+                    f"模型流式调用出现瞬时连接中断，准备第 {attempt + 2}/{max_stream_attempts} 次重试: "
+                    f"root_run_uid={root_run_uid}, err={type(exc).__name__}, cause={exc.__cause__!r}"
+                )
+                if completed_tool_records or created_artifacts_meta:
+                    tool_lines = "\n".join(
+                        f"- 工具 `{rec['tool_name']}` 已完成，返回摘要：{rec['result_preview']}" for rec in completed_tool_records[-8:]
+                    )
+                    art_lines = "\n".join(
+                        f"- 产物 `{a['name']}`（artifact_uid={a['artifact_uid']}）已保存" for a in created_artifacts_meta
+                    )
+                    current_prompt = (
+                        f"用户原始请求：{user_prompt}\n\n"
+                        f"本轮已成功完成以下工具调用与产物：\n{tool_lines}\n{art_lines}\n\n"
+                        f"刚才模型网络连接短暂中断。请不要重复调用已完成工具或重复保存同一产物，直接基于上述结果完成最终清晰回复。"
+                    )
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+
+            if text_started:
+                await run_event_bus.publish(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    payload=ag_ui_mapper.text_message_end(assistant_msg_uid, subagent_run_id=subagent_run_id),
+                )
+                text_started = False
+
+            partial_text = "".join(text_buf).strip()
+            partial_reasoning = "".join(reasoning_buf).strip() or None
+            if partial_text or completed_tool_records or created_artifacts_meta:
+                checkpoint_parts: list[str] = []
+                if partial_text:
+                    checkpoint_parts.append(partial_text)
+                if created_artifacts_meta:
+                    art_names = "、".join(f"`{a['name']}`（{a['artifact_uid']}）" for a in created_artifacts_meta)
+                    checkpoint_parts.append(f"已保存产物：{art_names}。")
+                checkpoint_parts.append("（因模型上游连接中断未能完成最终回复，可发送「继续」基于上述进展继续。）")
+                await _append_message(
+                    session_uid=session_uid,
+                    root_run_uid=root_run_uid,
+                    run_uid=run_uid,
+                    role=MessageRole.ASSISTANT,
+                    visibility=MessageVisibility.INTERNAL if is_subagent else MessageVisibility.PUBLIC,
+                    content_text="\n\n".join(checkpoint_parts),
+                    reasoning_text=partial_reasoning,
+                    state=MessageState.INCOMPLETE,
+                    message_uid=assistant_msg_uid,
+                )
+            raise
+        finally:
+            await close_pydantic_ai_model(model)
+
+    if not text_started and result_output:
+        text_started = True
+        text_buf.append(result_output)
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.text_message_start(assistant_msg_uid, subagent_run_id=subagent_run_id),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.text_message_content(assistant_msg_uid, result_output, subagent_run_id=subagent_run_id),
+        )
+
+    await _close_open_reasoning()
+    if text_started:
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=run_uid,
+            payload=ag_ui_mapper.text_message_end(assistant_msg_uid, subagent_run_id=subagent_run_id),
+        )
+
+    final_text = "".join(text_buf) or "已完成执行。"
+    final_reasoning = "".join(reasoning_buf) or None
+    duration_ms = max(1, int((time.perf_counter() - turn_t0) * 1000))
+    ttft_ms = max(1, int((first_token_t - turn_t0) * 1000)) if first_token_t is not None else None
+    breakdown = _build_context_breakdown(
+        snapshot=snapshot,
+        instructions=instructions,
+        user_prompt=user_prompt,
+        history_messages=history_messages,
+        tool_result_texts=[rec["result_preview"] for rec in completed_tool_records],
+        delegation_enabled=bool(runtime_settings.get("enable_subagent_delegation", True) and depth < max_depth),
+    )
+    est_input_tokens = (
+        breakdown["system_prompt"]["tokens"]
+        + breakdown["tool_schemas"]["tokens"]
+        + breakdown["history_and_tools"]["tokens"]
+        + breakdown["current_input"]["tokens"]
+    )
+    est_output_tokens = _estimate_tokens(final_text) + _estimate_tokens(final_reasoning or "")
+    has_actual_usage = captured_usage["total_tokens"] > 0 or captured_usage["input_tokens"] > 0 or captured_usage["output_tokens"] > 0
+    in_tokens = captured_usage["input_tokens"] if has_actual_usage else est_input_tokens
+    out_tokens = captured_usage["output_tokens"] if has_actual_usage else est_output_tokens
+    total_tokens = captured_usage["total_tokens"] if has_actual_usage and captured_usage["total_tokens"] > 0 else (in_tokens + out_tokens)
+    usage_payload = {
+        "model_code": model_cfg.get("model_code") or "",
+        "model_display_name": model_cfg.get("display_name") or model_cfg.get("model_code") or "",
+        "thinking_mode": thinking_mode,
+        "duration_ms": duration_ms,
+        "ttft_ms": ttft_ms,
+        "input_tokens": in_tokens,
+        "output_tokens": out_tokens,
+        "total_tokens": total_tokens,
+        "is_estimated": not has_actual_usage,
+        "llm_requests": captured_usage["requests"] or 1,
+        "tool_calls": captured_usage["tool_calls"] or len(completed_tool_records),
+        "subagent_count": subagent_invoked_count,
+        "context_breakdown": breakdown,
+    }
+    if usage_sink is not None:
+        usage_sink.update(usage_payload)
+
+    await _append_message(
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        run_uid=run_uid,
+        role=MessageRole.ASSISTANT,
+        visibility=MessageVisibility.INTERNAL if is_subagent else MessageVisibility.PUBLIC,
+        content_text=final_text,
+        reasoning_text=final_reasoning,
+        message_uid=assistant_msg_uid,
+        token_usage_json=usage_payload,
+    )
+    return final_text, artifact_uids, False
+
+
+async def _execute_single_agent_turn(
+    *,
+    run_uid: str,
+    session_uid: str,
+    root_run_uid: str,
+    snapshot: dict[str, Any],
+    user_prompt: str,
+    thinking_mode: str,
+    depth: int,
+    is_subagent: bool,
+    history_messages: list[SessionMessage],
+    resume_entries: list[dict[str, Any]] | None = None,
+    ancestor_agent_uids: set[str] | None = None,
+    subagent_semaphore: asyncio.Semaphore | None = None,
+) -> tuple[str, list[str]]:
+    """根据模型配置自动路由至本地演示引擎或真实 PydanticAI 执行引擎。"""
+    model_cfg = snapshot.get("model") or {}
+    is_demo = model_cfg.get("provider_code") == "local_demo" or model_cfg.get("model_code") == "yp-demo-multi-agent"
+    if is_demo:
+        summary, art_uids, _ = await _execute_demo_pipeline(
+            run_uid=run_uid,
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            snapshot=snapshot,
+            user_prompt=user_prompt,
+            thinking_mode=thinking_mode,
+            depth=depth,
+            is_subagent=is_subagent,
+            resume_entries=resume_entries,
+        )
+        return summary, art_uids
+
+    summary, art_uids, _ = await _execute_real_pydantic_ai(
+        run_uid=run_uid,
+        session_uid=session_uid,
+        root_run_uid=root_run_uid,
+        snapshot=snapshot,
+        user_prompt=user_prompt,
+        thinking_mode=thinking_mode,
+        depth=depth,
+        is_subagent=is_subagent,
+        history_messages=history_messages,
+        ancestor_agent_uids=ancestor_agent_uids,
+        subagent_semaphore=subagent_semaphore,
+    )
+    return summary, art_uids
+
+
+async def execute_root_run(
+    *,
+    root_run_uid: str,
+    resume_entries: list[dict[str, Any]] | None = None,
+) -> None:
+    """后台执行顶层根 Run：完成历史修复、AG-UI 生命周期推送、审批暂停与终态清理。"""
+    async with AsyncSessionLocal() as db:
+        run_row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
+        if not run_row:
+            return
+        session_uid = run_row.session_uid
+        snapshot = run_row.agent_config_snapshot_json or {}
+        thinking_mode = run_row.thinking_mode
+        user_prompt = str((run_row.input_payload_json or {}).get("message") or "")
+        run_row.state = RunState.RUNNING
+        if not run_row.started_at:
+            run_row.started_at = shanghai_now(naive=True)
+        await db.commit()
+
+        history = await repair_session_history(db, session_uid)
+
+    if not resume_entries:
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=root_run_uid,
+            payload=ag_ui_mapper.run_started(session_uid, root_run_uid),
+        )
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=root_run_uid,
+            payload=ag_ui_mapper.state_snapshot(
+                {
+                    "plans": {},
+                    "artifacts": [],
+                    "interrupts": [],
+                }
+            ),
+        )
+
+    root_usage: dict[str, Any] = {}
+    try:
+        model_cfg = snapshot.get("model") or {}
+        is_demo = model_cfg.get("provider_code") == "local_demo" or model_cfg.get("model_code") == "yp-demo-multi-agent"
+        if is_demo:
+            summary, _, waiting_resume = await _execute_demo_pipeline(
+                run_uid=root_run_uid,
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                snapshot=snapshot,
+                user_prompt=user_prompt,
+                thinking_mode=thinking_mode,
+                depth=0,
+                is_subagent=False,
+                resume_entries=resume_entries,
+                history_messages=history,
+                usage_sink=root_usage,
+            )
+        else:
+            summary, _, waiting_resume = await _execute_real_pydantic_ai(
+                run_uid=root_run_uid,
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                snapshot=snapshot,
+                user_prompt=user_prompt,
+                thinking_mode=thinking_mode,
+                depth=0,
+                is_subagent=False,
+                history_messages=history,
+                usage_sink=root_usage,
+            )
+
+        if waiting_resume:
+            async with AsyncSessionLocal() as db:
+                row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
+                if row:
+                    row.state = RunState.WAITING_RESUME
+                    await db.commit()
+            await run_event_bus.publish(
+                session_uid=session_uid,
+                root_run_uid=root_run_uid,
+                run_uid=root_run_uid,
+                payload=ag_ui_mapper.run_finished(
+                    session_uid,
+                    root_run_uid,
+                    result={"outcome": "waiting_resume"},
+                ),
+            )
+            return
+
+        async with AsyncSessionLocal() as db:
+            row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
+            if row:
+                row.state = RunState.COMPLETED
+                row.output_summary = summary
+                row.step_count += 1
+                if root_usage:
+                    row.usage_json = root_usage
+                row.finished_at = shanghai_now(naive=True)
+            sess = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+            if sess and sess.active_run_uid == root_run_uid:
+                sess.active_run_uid = None
+            await db.commit()
+
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=root_run_uid,
+            payload=ag_ui_mapper.run_finished(session_uid, root_run_uid, result={"outcome": "completed"}),
+        )
+    except asyncio.CancelledError:
+        async with AsyncSessionLocal() as db:
+            row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
+            if row:
+                row.state = RunState.CANCELLED
+                row.failure_code = RunFailureCode.CANCELLED_BY_USER
+                row.error_message = "运行已被用户取消"
+                row.finished_at = shanghai_now(naive=True)
+            sess = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+            if sess and sess.active_run_uid == root_run_uid:
+                sess.active_run_uid = None
+            await db.commit()
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=root_run_uid,
+            payload=ag_ui_mapper.run_error("运行已被用户取消", code=RunFailureCode.CANCELLED_BY_USER),
+        )
+    except Exception as exc:
+        logger.exception(f"根 Run 执行失败: root_run_uid={root_run_uid}")
+        safe_msg, error_detail = _extract_error_details(exc, snapshot)
+        failure_code = RunFailureCode.TOOL_TIMEOUT if _is_timeout_error(exc) else RunFailureCode.LLM_ERROR
+        async with AsyncSessionLocal() as db:
+            row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == root_run_uid))).scalars().first()
+            if row:
+                row.state = RunState.FAILED
+                row.failure_code = failure_code
+                row.error_message = safe_msg
+                row.error_detail_json = error_detail
+                row.finished_at = shanghai_now(naive=True)
+            sess = (await db.execute(select(AgentSession).where(AgentSession.session_uid == session_uid))).scalars().first()
+            if sess and sess.active_run_uid == root_run_uid:
+                sess.active_run_uid = None
+            await db.commit()
+        await run_event_bus.publish(
+            session_uid=session_uid,
+            root_run_uid=root_run_uid,
+            run_uid=root_run_uid,
+            payload=ag_ui_mapper.run_error(safe_msg, code=failure_code),
+        )

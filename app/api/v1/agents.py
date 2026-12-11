@@ -1,0 +1,117 @@
+# @Time    : 2026-12-10 17:30:00
+# @Author  : yangyuexiong
+# @File    : agents.py
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.response import api_response
+from app.core.security import check_admin_existence
+from app.db.session import get_db_session
+from app.models.admin import Admin
+from app.schemas.agents.agent import (
+    AgentCreateIn,
+    AgentUpdateIn,
+    KbBindingItemIn,
+    McpBindingItemIn,
+    SkillBindingItemIn,
+    ToolBindingItemIn,
+)
+from app.services.agents import agent_service
+
+router = APIRouter(prefix="/agents", tags=["Agent 管理"])
+
+
+@router.get("", summary="查询 Agent 列表")
+async def get_agents(
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """返回全部未删除的 Agent 配置列表。"""
+    return api_response(data=await agent_service.list_agents(db))
+
+
+@router.post("", summary="创建 Agent")
+async def create_agent(
+    payload: AgentCreateIn,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """创建新的业务 Agent 配置。"""
+    return api_response(http_code=201, code=201, data=await agent_service.create_agent(db, payload, admin.id))
+
+
+@router.get("/{agent_uid}", summary="查询 Agent 详情")
+async def get_agent(
+    agent_uid: str,
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """返回指定 Agent 完整配置及全部资源绑定。"""
+    return api_response(data=await agent_service.get_agent_detail(db, agent_uid))
+
+
+@router.put("/{agent_uid}", summary="保存 Agent 配置")
+async def update_agent(
+    agent_uid: str,
+    payload: AgentUpdateIn,
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """按乐观锁版本保存 Agent 配置。"""
+    return api_response(data=await agent_service.update_agent(db, agent_uid, payload))
+
+
+@router.delete("/{agent_uid}", summary="删除 Agent")
+async def delete_agent(
+    agent_uid: str,
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """逻辑删除非默认 Agent。"""
+    await agent_service.delete_agent(db, agent_uid)
+    return api_response(code=204)
+
+
+@router.put("/{agent_uid}/tools", summary="保存工具绑定")
+async def put_tools(
+    agent_uid: str,
+    items: list[ToolBindingItemIn],
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """原子更新 Agent 的工具绑定列表。"""
+    return api_response(data=await agent_service.replace_tool_bindings(db, agent_uid, items))
+
+
+@router.put("/{agent_uid}/mcp-servers", summary="保存 MCP Server 绑定")
+async def put_mcp_servers(
+    agent_uid: str,
+    items: list[McpBindingItemIn],
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """原子更新 Agent 的 MCP Server 绑定列表。"""
+    return api_response(data=await agent_service.replace_mcp_bindings(db, agent_uid, items))
+
+
+@router.put("/{agent_uid}/skills", summary="保存技能绑定")
+async def put_skills(
+    agent_uid: str,
+    items: list[SkillBindingItemIn],
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """原子更新 Agent 的技能绑定列表。"""
+    return api_response(data=await agent_service.replace_skill_bindings(db, agent_uid, items))
+
+
+@router.put("/{agent_uid}/knowledge-bases", summary="保存知识库绑定")
+async def put_knowledge_bases(
+    agent_uid: str,
+    items: list[KbBindingItemIn],
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """原子更新 Agent 的知识库绑定列表。"""
+    return api_response(data=await agent_service.replace_kb_bindings(db, agent_uid, items))

@@ -1,0 +1,196 @@
+# @Time    : 2026-12-10 16:08:00
+# @Author  : yangyuexiong
+# @File    : agent_factory.py
+
+from typing import Any
+
+from loguru import logger
+from sqlalchemy import select
+
+from app.core.enums import ModelProviderType, PromptMergeStrategy, SkillLoadMode
+from app.core.security import decrypt_secret
+from app.db.session import AsyncSessionLocal
+from app.models.llm.model_provider import ModelProvider
+
+
+HARNESS_SYSTEM_RULES = (
+    "【多 Agent 协同与任务拆解规范】\n"
+    "1. 面对复杂任务时，先调用规划工具拆解清晰步骤并持续更新进度。\n"
+    "2. 根据用户消息语义判断是否需要委派候选子 Agent：简单问答可直接回答；"
+    "需要专业分工时调用 delegate_subagent 按需委派 1 个或多个子 Agent，也可调用 discover_subagents 搜索更多可用子 Agent。\n"
+    "3. 产出长报告、对比表或代码草稿时，沉淀为命名产物（Artifact），在回复中给出清晰结论。"
+)
+
+SUBAGENT_HARNESS_SYSTEM_RULES = (
+    "【子 Agent 专项执行规范】\n"
+    "1. 你当前作为被委派的专业子 Agent 执行独立子任务，请先调用规划工具拆解本专业步骤并持续更新进度。\n"
+    "2. 请专注直接完成被分配的专业任务，不要随意再次委派其他子 Agent，避免递归套娃与超时。\n"
+    "3. 产出详尽报告、对比表或代码草稿时，调用 save_artifact 沉淀为命名产物，并返回精炼明确的结论供主 Agent 汇总。"
+)
+
+
+def compose_system_instructions(snapshot: dict[str, Any], *, is_subagent: bool = False) -> str:
+    """按合并策略拼装用户系统指令、常驻技能指令、子 Agent 目录与内置 Harness 规范。"""
+    instructions_cfg = snapshot.get("instructions") or {}
+    user_prompt = (instructions_cfg.get("system_prompt") or "").strip()
+    strategy = instructions_cfg.get("prompt_merge_strategy") or PromptMergeStrategy.APPEND_HARNESS
+    harness_rules = SUBAGENT_HARNESS_SYSTEM_RULES if is_subagent else HARNESS_SYSTEM_RULES
+
+    sections: list[str] = []
+    if strategy == PromptMergeStrategy.PREPEND_HARNESS:
+        sections.append(harness_rules)
+        if user_prompt:
+            sections.append(user_prompt)
+    else:
+        if user_prompt:
+            sections.append(user_prompt)
+        sections.append(harness_rules)
+
+    skills = snapshot.get("skills") or []
+    always_skills = [s for s in skills if s.get("load_mode") == SkillLoadMode.ALWAYS_INJECT and s.get("instructions_markdown")]
+    if always_skills:
+        skill_lines = ["【常驻技能指令】"]
+        for s in always_skills:
+            skill_lines.append(f"- {s['name']} ({s['code']}): {s['instructions_markdown']}")
+        sections.append("\n".join(skill_lines))
+
+    on_demand_skills = [s for s in skills if s.get("load_mode") != SkillLoadMode.ALWAYS_INJECT]
+    if on_demand_skills:
+        catalog_lines = ["【可按需加载技能目录】"]
+        for s in on_demand_skills:
+            catalog_lines.append(f"- {s['code']}: {s.get('description') or s['name']}")
+        sections.append("\n".join(catalog_lines))
+
+    subagents = [] if is_subagent else (snapshot.get("subagents") or [])
+    if subagents:
+        sub_lines = ["【本轮按用户消息动态匹配的候选子 Agent 目录】"]
+        for sub in subagents:
+            tags_str = f" | 标签: {', '.join(sub['tags'])}" if sub.get("tags") else ""
+            reasons_str = f" | 匹配依据: {'; '.join(sub['match_reasons'])}" if sub.get("match_reasons") else ""
+            rec_mark = "[推荐] " if sub.get("recommended") else ""
+            sub_lines.append(
+                f"- {rec_mark}{sub.get('name', sub['alias_name'])} (code={sub['alias_name']}): "
+                f"{sub.get('delegation_description') or sub.get('name')}{tags_str}{reasons_str}"
+            )
+        sections.append("\n".join(sub_lines))
+
+    return "\n\n".join(sections)
+
+
+async def resolve_provider_runtime_config(provider_uid: str) -> dict[str, Any]:
+    """运行时按需读取供应商连接配置并解密 API Key，不将明文写入配置快照。"""
+    default_cfg: dict[str, Any] = {
+        "provider_code": "openai_compatible",
+        "provider_type": ModelProviderType.OPENAI_COMPATIBLE,
+        "base_url": None,
+        "api_key": "",
+        "timeout_seconds": 120,
+        "max_retries": 2,
+        "extra_headers": {},
+    }
+    if not provider_uid:
+        return default_cfg
+    async with AsyncSessionLocal() as db:
+        row = (await db.execute(select(ModelProvider).where(ModelProvider.provider_uid == provider_uid, ModelProvider.is_deleted == 0))).scalars().first()
+    if not row:
+        return default_cfg
+    return {
+        "provider_code": row.code,
+        "provider_type": row.provider_type,
+        "base_url": row.base_url,
+        "api_key": decrypt_secret(row.api_key_encrypted),
+        "timeout_seconds": int(row.timeout_seconds or 120),
+        "max_retries": int(row.max_retries if row.max_retries is not None else 2),
+        "extra_headers": dict(row.extra_headers_json or {}),
+    }
+
+
+async def resolve_provider_credentials(provider_uid: str) -> tuple[str, str | None, str]:
+    """运行时按需解密供应商 API Key，不将明文写入配置快照。"""
+    cfg = await resolve_provider_runtime_config(provider_uid)
+    return cfg["api_key"], cfg["base_url"], cfg["provider_type"]
+
+
+def build_pydantic_ai_model(
+    *,
+    provider_type: str,
+    model_code: str,
+    api_key: str,
+    base_url: str | None,
+    provider_code: str | None = None,
+    timeout_seconds: int = 120,
+    max_retries: int = 2,
+    extra_headers: dict[str, Any] | None = None,
+) -> Any:
+    """根据供应商协议类型动态构建 PydanticAI Model 实例，并禁用易失效的 HTTP/1.1 keep-alive 复用。"""
+    if provider_type == ModelProviderType.ANTHROPIC:
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
+        provider = AnthropicProvider(api_key=api_key)
+        return AnthropicModel(model_code, provider=provider)
+
+    if provider_type == ModelProviderType.GOOGLE_GEMINI:
+        from pydantic_ai.models.google import GoogleModel
+        from pydantic_ai.providers.google import GoogleProvider
+
+        provider = GoogleProvider(api_key=api_key)
+        return GoogleModel(model_code, provider=provider)
+
+    if provider_type not in {
+        ModelProviderType.OPENAI,
+        ModelProviderType.OPENAI_COMPATIBLE,
+        ModelProviderType.DEEPSEEK,
+        ModelProviderType.AZURE_OPENAI,
+    }:
+        logger.warning(f"未专门适配的供应商类型 {provider_type}，回退使用 OpenAI 兼容协议")
+
+    import httpx2
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+    effective_timeout = float(max(int(timeout_seconds or 120), 180))
+    http_client = httpx2.AsyncClient(
+        timeout=httpx2.Timeout(
+            timeout=effective_timeout,
+            connect=min(15.0, effective_timeout),
+            read=effective_timeout,
+            write=min(60.0, effective_timeout),
+            pool=min(30.0, effective_timeout),
+        ),
+        limits=httpx2.Limits(max_connections=100, max_keepalive_connections=0),
+    )
+    default_headers = {str(k): str(v) for k, v in (extra_headers or {}).items()} or None
+    effective_base_url = base_url.strip() if base_url and base_url.strip() else None
+    if not effective_base_url and provider_type == ModelProviderType.DEEPSEEK:
+        effective_base_url = "https://api.deepseek.com/v1"
+    effective_api_key = api_key or "api-key-not-set"
+
+    sdk_retries = min(max(int(max_retries), 0), 1)
+    oai_client = AsyncOpenAI(
+        api_key=effective_api_key,
+        base_url=effective_base_url,
+        max_retries=sdk_retries,
+        timeout=effective_timeout,
+        default_headers=default_headers,
+        http_client=http_client,
+    )
+    if provider_type == ModelProviderType.OPENAI and not effective_base_url:
+        provider = OpenAIProvider(openai_client=oai_client)
+    else:
+        provider = OpenAICompatibleProvider(provider_code or str(provider_type), openai_client=oai_client)
+    return OpenAIChatModel(model_code, provider=provider)
+
+
+async def close_pydantic_ai_model(model: Any) -> None:
+    """安全关闭模型底层自建 HTTP 客户端连接池，避免文件描述符泄漏。"""
+    try:
+        provider = getattr(model, "_provider", None)
+        client = getattr(provider, "client", None) or getattr(provider, "_client", None)
+        http_client = getattr(client, "_client", None)
+        if http_client is not None and hasattr(http_client, "aclose"):
+            await http_client.aclose()
+    except Exception:
+        pass

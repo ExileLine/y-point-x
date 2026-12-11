@@ -15,7 +15,9 @@ from loguru import logger
 from app.core.config import get_config, normalize_env
 from app.core.enums import Environment
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
-from app.db.session import close_db, init_db
+from app.db.session import AsyncSessionLocal, close_db, init_db
+from app.runtime.executor.run_executor import run_executor
+from app.services.system.seed_service import ensure_default_coordinator_agent, seed_dev_defaults
 from app.tasks.scheduler import scheduler_init, scheduler_shutdown
 
 project_config = get_config()
@@ -37,16 +39,21 @@ def _log_startup_info() -> None:
 
 
 async def _init_db() -> None:
-    """初始化数据库连接池并检查迁移结构。"""
+    """初始化数据库连接池、核对迁移结构并保证全局唯一默认主 Agent 已就绪。"""
     logger.info(">>> 数据库连接池初始化")
     await init_db()
+    async with AsyncSessionLocal() as db:
+        if project_config.IS_DEV and project_config.DEV_SEED_ENABLED:
+            await seed_dev_defaults(db)
+        await ensure_default_coordinator_agent(db)
 
 
 async def _init_redis() -> None:
-    """初始化 Redis 连接池并记录连接状态。"""
+    """初始化 Redis 连接池并启动多节点取消信号监听。"""
     logger.info(">>> Redis连接池初始化")
     pool = await create_redis_connection_pool()
     await pool.ping()
+    await run_executor.start_cancel_listener()
     logger.info(">>> Redis 连接池初始化完成")
 
 
@@ -69,8 +76,9 @@ async def _shutdown_scheduler() -> None:
 
 
 async def _shutdown_redis() -> None:
-    """关闭 Redis 连接池并记录关闭异常。"""
+    """停止跨节点取消监听、关闭 Redis 连接池并记录关闭异常。"""
     try:
+        await run_executor.stop_cancel_listener()
         await close_redis_connection_pool()
         logger.info(">>> Redis 连接池已关闭")
     except Exception:

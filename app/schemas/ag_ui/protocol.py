@@ -1,0 +1,58 @@
+# @Time    : 2026-12-10 16:00:00
+# @Author  : yangyuexiong
+# @File    : protocol.py
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.enums import RunTriggerType, ThinkingMode
+
+
+class AgUiMessageIn(BaseModel):
+    """AG-UI 标准输入消息结构。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str | None = Field(default=None, description="客户端消息 ID", examples=["msg_client_01"])
+    role: str = Field(description="消息角色", examples=["user"])
+    content: Any = Field(default="", description="消息文本或内容块", examples=["请分析方案优缺点"])
+
+
+class AgUiResumeEntryIn(BaseModel):
+    """AG-UI 标准中断恢复项。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    interruptId: str = Field(min_length=1, max_length=64, description="中断唯一标识", examples=["int_xxx"])
+    toolCallId: str | None = Field(default=None, max_length=128, description="关联工具调用 ID", examples=["call_01"])
+    status: str = Field(default="resolved", description="恢复状态（resolved / cancelled）", examples=["resolved"])
+    payload: dict[str, Any] = Field(default_factory=dict, description="用户裁决或输入负载", examples=[{"approved": True}])
+
+
+class AgUiForwardedPropsIn(BaseModel):
+    """AG-UI 扩展透传属性（兼容业务控制字段）。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    agent_uid: str | None = Field(default=None, max_length=64, description="目标 Agent UID", examples=["agt_default_coordinator"])
+    model_uid: str | None = Field(default=None, max_length=64, description="本轮覆盖使用的模型 UID", examples=["mdl_demo_multi_agent"])
+    thinking_mode: ThinkingMode = Field(default=ThinkingMode.AUTO, description="思考模式", examples=[ThinkingMode.AUTO])
+    idempotency_key: str | None = Field(default=None, max_length=128, description="提交幂等键", examples=["req_001"])
+    trigger_type: RunTriggerType = Field(default=RunTriggerType.USER_MESSAGE, description="触发来源", examples=[RunTriggerType.USER_MESSAGE])
+    resumed_from_run_uid: str | None = Field(default=None, max_length=64, description="失败续聊来源 Run UID", examples=[None])
+
+
+class RunAgentInput(BaseModel):
+    """AG-UI 标准运行提交与恢复入参契约。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    threadId: str = Field(min_length=1, max_length=64, description="会话线程 ID（对应 session_uid）", examples=["sess_xxx"])
+    runId: str | None = Field(default=None, max_length=64, description="运行 ID（可选，服务端可自动生成）", examples=["run_xxx"])
+    messages: list[AgUiMessageIn] = Field(default_factory=list, description="消息列表（服务端仅提取末尾新增用户输入）")
+    state: dict[str, Any] = Field(default_factory=dict, description="客户端共享状态快照")
+    tools: list[dict[str, Any]] = Field(default_factory=list, description="前端声明工具列表")
+    context: list[dict[str, Any]] = Field(default_factory=list, description="上下文条目")
+    resume: list[AgUiResumeEntryIn] = Field(default_factory=list, description="中断恢复条目列表")
+    forwardedProps: AgUiForwardedPropsIn = Field(default_factory=AgUiForwardedPropsIn, description="业务透传参数")

@@ -1,0 +1,91 @@
+# @Time    : 2026-12-10 16:00:00
+# @Author  : yangyuexiong
+# @File    : resource.py
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.enums import KnowledgeBaseState, KnowledgeRetrievalMode, SkillState
+
+
+class SkillCreateIn(BaseModel):
+    """注册技能最小请求契约。"""
+
+    code: str = Field(min_length=1, max_length=128, description="技能唯一编码", examples=["sql_audit"])
+    name: str = Field(min_length=1, max_length=128, description="技能名称", examples=["SQL 审查规范"])
+    description: str = Field(default="", max_length=512, description="触发说明", examples=["用于审查慢查询与索引"])
+    version: str = Field(default="1.0.0", max_length=32, description="版本号", examples=["1.0.0"])
+    state: SkillState = Field(default=SkillState.ACTIVE, description="技能状态", examples=[SkillState.ACTIVE])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    instructions_markdown: str | None = Field(default=None, description="技能指令正文", examples=["优先检查全表扫描。"])
+    tags_json: list[str] = Field(default_factory=list, description="标签", examples=[["数据库"]])
+
+
+class SkillUpdateIn(BaseModel):
+    """更新技能请求契约。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=128, description="技能名称", examples=["SQL 审查规范"])
+    description: str | None = Field(default=None, max_length=512, description="触发说明", examples=["用于审查慢查询"])
+    version: str | None = Field(default=None, max_length=32, description="版本号", examples=["1.0.1"])
+    state: SkillState | None = Field(default=None, description="技能状态", examples=[SkillState.ACTIVE])
+    is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
+    instructions_markdown: str | None = Field(default=None, description="技能指令正文", examples=[None])
+    tags_json: list[str] | None = Field(default=None, description="标签", examples=[["数据库"]])
+
+
+class SkillOut(BaseModel):
+    """技能响应契约。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    skill_uid: str = Field(description="技能 UID", examples=["skl_xxx"])
+    code: str = Field(description="技能编码", examples=["sql_audit"])
+    name: str = Field(description="技能名称", examples=["SQL 审查规范"])
+    description: str = Field(description="触发说明", examples=[""])
+    version: str = Field(description="版本号", examples=["1.0.0"])
+    state: str = Field(description="状态", examples=["active"])
+    is_enabled: bool = Field(description="是否启用", examples=[True])
+    instructions_markdown: str | None = Field(default=None, description="指令正文", examples=[None])
+    tags_json: list[str] = Field(default_factory=list, description="标签", examples=[[]])
+
+
+class KnowledgeBaseCreateIn(BaseModel):
+    """注册知识库最小请求契约。"""
+
+    code: str = Field(min_length=1, max_length=64, description="知识库唯一编码", examples=["arch_docs"])
+    name: str = Field(min_length=1, max_length=128, description="知识库名称", examples=["架构文档库"])
+    description: str = Field(default="", max_length=512, description="内容领域描述", examples=["系统设计文档"])
+    state: KnowledgeBaseState = Field(default=KnowledgeBaseState.READY, description="就绪状态", examples=[KnowledgeBaseState.READY])
+    is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    embedding_model_uid: str | None = Field(default=None, max_length=64, description="Embedding 模型 UID", examples=[None])
+    default_retrieval_mode: KnowledgeRetrievalMode = Field(
+        default=KnowledgeRetrievalMode.HYBRID,
+        description="默认检索模式",
+        examples=[KnowledgeRetrievalMode.HYBRID],
+    )
+
+
+class KnowledgeBaseUpdateIn(BaseModel):
+    """更新知识库请求契约。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=128, description="知识库名称", examples=["架构文档库"])
+    description: str | None = Field(default=None, max_length=512, description="内容领域描述", examples=["系统设计文档"])
+    state: KnowledgeBaseState | None = Field(default=None, description="就绪状态", examples=[KnowledgeBaseState.READY])
+    is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
+    embedding_model_uid: str | None = Field(default=None, max_length=64, description="Embedding 模型 UID", examples=[None])
+    default_retrieval_mode: KnowledgeRetrievalMode | None = Field(default=None, description="默认检索模式", examples=[KnowledgeRetrievalMode.HYBRID])
+
+
+class KnowledgeBaseOut(BaseModel):
+    """知识库响应契约。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    kb_uid: str = Field(description="知识库 UID", examples=["kb_xxx"])
+    code: str = Field(description="知识库编码", examples=["arch_docs"])
+    name: str = Field(description="知识库名称", examples=["架构文档库"])
+    description: str = Field(description="领域描述", examples=[""])
+    state: str = Field(description="状态", examples=["ready"])
+    is_enabled: bool = Field(description="是否启用", examples=[True])
+    embedding_model_uid: str | None = Field(default=None, description="Embedding 模型 UID", examples=[None])
+    default_retrieval_mode: str = Field(description="默认检索模式", examples=["hybrid"])
+    document_count: int = Field(description="文档数", examples=[0])

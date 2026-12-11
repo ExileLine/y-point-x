@@ -1,0 +1,101 @@
+# @Time    : 2026-12-10 16:18:00
+# @Author  : yangyuexiong
+# @File    : runs.py
+
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, Header, Query
+from fastapi.responses import Response, StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.response import api_response
+from app.core.security import check_admin_existence
+from app.db.session import get_db_session
+from app.models.admin import Admin
+from app.runtime.events.event_bus import run_event_bus
+from app.services.artifacts.artifact_service import get_artifact_for_user
+from app.services.runs import run_service
+
+router = APIRouter(tags=["运行与产物"])
+
+
+@router.get("/runs", summary="查询历史运行列表")
+async def list_runs(
+    state: str | None = Query(default=None, description="按运行状态筛选"),
+    limit: int = Query(default=50, ge=1, le=200, description="返回数量上限"),
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """查询当前用户的顶层运行实例列表。"""
+    return api_response(data=await run_service.list_runs(db, admin.id, state=state, limit=limit))
+
+
+@router.get("/runs/{run_uid}/tree", summary="查询主/子 Run 树详情")
+async def get_run_tree(
+    run_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """返回指定 Run 所属的完整父子 Run 树、任务拆解、工具调用审计与产物列表。"""
+    return api_response(data=await run_service.get_run_tree(db, admin.id, run_uid))
+
+
+@router.post("/runs/{run_uid}/cancel", summary="取消运行")
+async def cancel_run(
+    run_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """级联取消指定根 Run 及其全部活跃子 Run。"""
+    return api_response(data=await run_service.cancel_run(db, admin.id, run_uid))
+
+
+@router.get("/runs/{run_uid}/events", summary="SSE 订阅与 Last-Event-ID 断线恢复")
+async def stream_run_events(
+    run_uid: str,
+    after_seq: int = Query(default=0, ge=0, description="回放起始事件序号游标"),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """凭 Last-Event-ID 或 after_seq 回放历史 AG-UI 事件并无缝切入实时 SSE 流。"""
+    tree = await run_service.get_run_tree(db, admin.id, run_uid)
+    cursor = after_seq
+    if last_event_id and last_event_id.isdigit():
+        cursor = max(cursor, int(last_event_id))
+
+    return StreamingResponse(
+        run_event_bus.stream_events(root_run_uid=tree["root_run_uid"], after_seq=cursor),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Run-Uid": tree["root_run_uid"],
+        },
+    )
+
+
+@router.get("/artifacts/{artifact_uid}/download", summary="授权查看或下载产物")
+async def download_artifact(
+    artifact_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """校验归属权限后返回产物原始内容（Content-Disposition 兼容中文文件名）。"""
+    art = await get_artifact_for_user(db, admin.id, artifact_uid)
+    content = art.content_text or ""
+    clean_name = (art.name or "").replace("\r", "").replace("\n", "").replace('"', "").strip() or f"{art.artifact_uid}.txt"
+    ascii_fallback = clean_name.encode("ascii", "ignore").decode("ascii").strip()
+    if not ascii_fallback or ascii_fallback.startswith("."):
+        ext = ascii_fallback if ascii_fallback.startswith(".") else ".txt"
+        ascii_fallback = f"{art.artifact_uid}{ext}"
+    encoded_name = quote(clean_name, safe="")
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=art.mime_type or "text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
