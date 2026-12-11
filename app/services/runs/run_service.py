@@ -33,6 +33,7 @@ from app.runtime.events import ag_ui_mapper
 from app.runtime.events.event_bus import run_event_bus
 from app.runtime.executor.run_executor import run_executor
 from app.services.agents.agent_service import build_agent_config_snapshot
+from app.services.attachments.attachment_service import load_attachments_for_user, serialize_attachment
 
 
 def _serialize_run(row: AgentRun) -> dict[str, Any]:
@@ -75,6 +76,10 @@ async def submit_or_resume_run(
     resumed_from_run_uid: str | None = None,
     requested_run_uid: str | None = None,
     resume_entries: list[dict[str, Any]] | None = None,
+    extra_skill_uids: list[str] | None = None,
+    extra_mcp_uids: list[str] | None = None,
+    extra_kb_uids: list[str] | None = None,
+    attachment_uids: list[str] | None = None,
 ) -> tuple[AgentRun, int]:
     """提交新 Run 或按 AG-UI resume 契约唤醒等待审批的 Run，返回 (root_run, start_after_seq)。"""
     session_row = (
@@ -180,7 +185,10 @@ async def submit_or_resume_run(
             )
         session_row.active_run_uid = None
 
+    bound_attachments = await load_attachments_for_user(db, user_id, attachment_uids or [])
     clean_message = (user_message or "").strip()
+    if not clean_message and bound_attachments:
+        clean_message = "请分析我上传的图片或附件内容。"
     if not clean_message:
         raise CustomException(status_code=400, detail="用户输入消息不能为空", custom_code=10001)
 
@@ -190,14 +198,23 @@ async def submit_or_resume_run(
         target_agent_uid,
         user_message=clean_message,
         model_uid_override=model_uid,
+        extra_skill_uids=extra_skill_uids,
+        extra_mcp_uids=extra_mcp_uids,
+        extra_kb_uids=extra_kb_uids,
     )
     run_uid = f"run_{shortuuid.uuid()[:16]}"
 
     session_row.last_message_seq += 1
     if session_row.title in {None, "", "新对话"}:
         session_row.title = clean_message[:32]
+    user_msg_uid = f"msg_{shortuuid.uuid()[:16]}"
+    msg_parts: list[dict[str, Any]] = [{"type": "text", "content": clean_message}]
+    for att in bound_attachments:
+        att.session_uid = session_uid
+        att.message_uid = user_msg_uid
+        msg_parts.append({"type": "attachment", **serialize_attachment(att)})
     user_msg = SessionMessage(
-        message_uid=f"msg_{shortuuid.uuid()[:16]}",
+        message_uid=user_msg_uid,
         session_uid=session_uid,
         root_run_uid=run_uid,
         run_uid=run_uid,
@@ -206,7 +223,7 @@ async def submit_or_resume_run(
         state=MessageState.COMPLETED,
         visibility=MessageVisibility.PUBLIC,
         content_text=clean_message,
-        parts_json=[{"type": "text", "content": clean_message}],
+        parts_json=msg_parts,
     )
     db.add(user_msg)
 
@@ -223,7 +240,10 @@ async def submit_or_resume_run(
         state=RunState.QUEUED,
         idempotency_key=idempotency_key,
         thinking_mode=thinking_mode,
-        input_payload_json={"message": clean_message},
+        input_payload_json={
+            "message": clean_message,
+            "attachment_uids": [a.attachment_uid for a in bound_attachments],
+        },
         agent_config_snapshot_json=snapshot,
         resumed_from_run_uid=resumed_from_run_uid,
     )
@@ -296,9 +316,14 @@ async def get_run_tree(db: AsyncSession, user_id: int, run_uid: str) -> dict[str
         )
     ).scalars().all()
 
+    root_run_obj = next((r for r in runs if r.run_uid == root_uid), runs[0] if runs else target)
+    root_snapshot = root_run_obj.agent_config_snapshot_json or {}
+
     return {
         "root_run_uid": root_uid,
         "session_uid": target.session_uid,
+        "mcp_routing": root_snapshot.get("mcp_routing"),
+        "kb_routing": root_snapshot.get("kb_routing"),
         "runs": [_serialize_run(r) for r in runs],
         "plan_tasks": [
             {

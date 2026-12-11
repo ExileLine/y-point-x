@@ -56,10 +56,52 @@ def compose_system_instructions(snapshot: dict[str, Any], *, is_subagent: bool =
 
     on_demand_skills = [s for s in skills if s.get("load_mode") != SkillLoadMode.ALWAYS_INJECT]
     if on_demand_skills:
-        catalog_lines = ["【可按需加载技能目录】"]
+        catalog_lines = ["【可按需加载技能目录（可调用 load_skill 工具读取完整指南）】"]
         for s in on_demand_skills:
             catalog_lines.append(f"- {s['code']}: {s.get('description') or s['name']}")
         sections.append("\n".join(catalog_lines))
+
+    mcp_servers = snapshot.get("mcp_servers") or []
+    if mcp_servers:
+        source_labels = {
+            "pinned_user": "用户手动勾选",
+            "agent_bound": "Agent 绑定",
+            "auto_matched": "系统按消息自动匹配",
+        }
+        mcp_lines = [
+            "【本轮候选外部 MCP 连接器】",
+            "说明：以下连接器仅为本轮可用候选工具集，请结合用户真实需求自主决定是否需要调用；若问题无需外部实时数据或操作，可直接回答而无需强制调用。",
+        ]
+        for m in mcp_servers:
+            src_label = source_labels.get(str(m.get("match_source") or ""), "候选")
+            reasons = m.get("match_reasons") or []
+            reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            mcp_lines.append(
+                f"- [{src_label}] {m.get('name', m.get('code'))} (前缀 mcp_{m.get('code')}__){reason_str}"
+            )
+        sections.append("\n".join(mcp_lines))
+
+    knowledge_bases = snapshot.get("knowledge_bases") or []
+    if knowledge_bases:
+        kb_source_labels = {
+            "pinned_user": "用户手动勾选",
+            "agent_bound": "Agent 绑定",
+            "auto_matched": "系统按消息自动匹配",
+        }
+        kb_lines = [
+            "【本轮候选知识库】",
+            "说明：以下知识库仅为本轮可用候选集合，请结合用户真实问题自主决定是否需要调用 search_knowledge_base 工具检索；"
+            "若是闲聊、通用常识或与知识库领域无关的问题，请直接回答而无需强制调用；"
+            "若检索并引用了库中内容，请在正文对应句末使用检索结果提供的编号角标（如 [1]、[2]）标注出处，"
+            "无需在回复末尾重复手写「参考文档」清单（界面会自动渲染可点击的参考文档与原文预览）。",
+        ]
+        for kb in knowledge_bases:
+            src_label = kb_source_labels.get(str(kb.get("match_source") or ""), "候选")
+            desc = kb.get("description") or kb.get("name") or kb.get("code")
+            reasons = kb.get("match_reasons") or []
+            reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            kb_lines.append(f"- [{src_label}] {kb.get('name', kb.get('code'))} (code={kb.get('code')}): {desc}{reason_str}")
+        sections.append("\n".join(kb_lines))
 
     subagents = [] if is_subagent else (snapshot.get("subagents") or [])
     if subagents:

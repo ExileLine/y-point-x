@@ -10,6 +10,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums import ApprovalPolicy, ToolCallability, ToolRiskLevel
 from app.models.agents.agent_profile import AgentProfile
 from app.models.knowledge.agent_kb_binding import AgentKbBinding
+from app.models.knowledge.kb_document import KbDocument
 from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
@@ -19,6 +20,8 @@ from app.models.tools.agent_mcp_binding import AgentMcpBinding
 from app.models.tools.agent_tool_binding import AgentToolBinding
 from app.models.tools.mcp_server import McpServer
 from app.models.tools.tool_definition import ToolDefinition
+from app.runtime.engine.kb_matcher import resolve_kb_candidates_for_turn
+from app.runtime.engine.mcp_matcher import resolve_mcp_candidates_for_turn
 from app.runtime.engine.subagent_matcher import load_available_subagents, match_subagents_for_message
 from app.schemas.agents.agent import (
     AgentCreateIn,
@@ -327,6 +330,9 @@ async def build_agent_config_snapshot(
     user_message: str | None = None,
     exclude_agent_uids: set[str] | None = None,
     model_uid_override: str | None = None,
+    extra_skill_uids: list[str] | None = None,
+    extra_mcp_uids: list[str] | None = None,
+    extra_kb_uids: list[str] | None = None,
 ) -> dict:
     """构建无明文密钥的完整 Agent 运行时配置快照，并按用户消息动态匹配候选子 Agent。"""
     agent = (await db.execute(select(AgentProfile).where(AgentProfile.agent_uid == agent_uid, AgentProfile.is_deleted == 0))).scalars().first()
@@ -404,11 +410,13 @@ async def build_agent_config_snapshot(
                 "risk_level": tool.risk_level,
                 "effective_requires_approval": effective_approval,
                 "timeout_seconds": tool.timeout_seconds,
+                "input_schema_json": tool.input_schema_json or {},
+                "execution_config_json": tool.execution_config_json or {},
                 "parameter_overrides": tb.parameter_overrides_json or {},
             }
         )
 
-    mcp_servers: list[dict] = []
+    agent_bound_mcps: list[dict] = []
     mcp_bindings = (
         await db.execute(
             select(AgentMcpBinding)
@@ -428,11 +436,12 @@ async def build_agent_config_snapshot(
         ).scalars().first()
         if not mcp:
             continue
-        mcp_servers.append(
+        agent_bound_mcps.append(
             {
                 "mcp_uid": mcp.mcp_uid,
                 "code": mcp.code,
                 "name": mcp.name,
+                "description": mcp.description or "",
                 "transport_type": mcp.transport_type,
                 "endpoint_url": mcp.endpoint_url,
                 "allowed_tool_names": mb.allowed_tool_names_json,
@@ -442,6 +451,22 @@ async def build_agent_config_snapshot(
                 "timeout_seconds": mcp.timeout_seconds,
             }
         )
+
+    all_enabled_mcps = (
+        await db.execute(
+            select(McpServer)
+            .where(McpServer.is_enabled.is_(True), McpServer.is_deleted == 0)
+            .order_by(McpServer.id.asc())
+        )
+    ).scalars().all()
+    mcp_route_result = resolve_mcp_candidates_for_turn(
+        user_message=user_message,
+        agent_bound_specs=agent_bound_mcps,
+        pinned_user_uids=extra_mcp_uids,
+        all_enabled_mcps=list(all_enabled_mcps),
+    )
+    mcp_servers = mcp_route_result["selected_mcps"]
+    mcp_routing = mcp_route_result["mcp_routing"]
 
     skills: list[dict] = []
     skill_bindings = (
@@ -473,7 +498,33 @@ async def build_agent_config_snapshot(
                 }
             )
 
-    knowledge_bases: list[dict] = []
+    if extra_skill_uids:
+        seen_skills = {s["skill_uid"] for s in skills}
+        extra_skills = (
+            await db.execute(
+                select(SkillDefinition).where(
+                    SkillDefinition.skill_uid.in_(extra_skill_uids),
+                    SkillDefinition.is_enabled.is_(True),
+                    SkillDefinition.is_deleted == 0,
+                )
+            )
+        ).scalars().all()
+        for skill in extra_skills:
+            if skill.skill_uid in seen_skills:
+                continue
+            seen_skills.add(skill.skill_uid)
+            skills.append(
+                {
+                    "skill_uid": skill.skill_uid,
+                    "code": skill.code,
+                    "name": skill.name,
+                    "load_mode": "always_inject",
+                    "description": skill.description,
+                    "instructions_markdown": skill.instructions_markdown,
+                }
+            )
+
+    agent_bound_kbs: list[dict] = []
     kb_bindings = (
         await db.execute(
             select(AgentKbBinding)
@@ -492,17 +543,48 @@ async def build_agent_config_snapshot(
             )
         ).scalars().first()
         if kb:
-            knowledge_bases.append(
+            agent_bound_kbs.append(
                 {
                     "kb_uid": kb.kb_uid,
                     "code": kb.code,
                     "name": kb.name,
-                    "description": kb.description,
+                    "description": kb.description or "",
                     "retrieval_mode": kb_b.retrieval_mode_override or kb.default_retrieval_mode,
                     "top_k": kb_b.top_k,
                     "score_threshold": kb_b.score_threshold,
                 }
             )
+
+    all_enabled_kbs = (
+        await db.execute(
+            select(KnowledgeBase)
+            .where(KnowledgeBase.is_enabled.is_(True), KnowledgeBase.is_deleted == 0)
+            .order_by(KnowledgeBase.id.asc())
+        )
+    ).scalars().all()
+    doc_filenames_by_kb: dict[str, list[str]] = {}
+    if all_enabled_kbs:
+        enabled_kb_uids = [k.kb_uid for k in all_enabled_kbs]
+        doc_rows = (
+            await db.execute(
+                select(KbDocument.kb_uid, KbDocument.filename).where(
+                    KbDocument.kb_uid.in_(enabled_kb_uids),
+                    KbDocument.is_deleted == 0,
+                )
+            )
+        ).all()
+        for doc_kb_uid, doc_filename in doc_rows:
+            doc_filenames_by_kb.setdefault(str(doc_kb_uid), []).append(str(doc_filename))
+
+    kb_route_result = resolve_kb_candidates_for_turn(
+        user_message=user_message,
+        agent_bound_specs=agent_bound_kbs,
+        pinned_user_uids=extra_kb_uids,
+        all_enabled_kbs=list(all_enabled_kbs),
+        doc_filenames_by_kb=doc_filenames_by_kb,
+    )
+    knowledge_bases = kb_route_result["selected_kbs"]
+    kb_routing = kb_route_result["kb_routing"]
 
     effective_params = {}
     if model and model.default_params_json:
@@ -529,6 +611,7 @@ async def build_agent_config_snapshot(
             "display_name": model.display_name if model else agent.model_uid,
             "supports_reasoning": model.supports_reasoning if model else True,
             "supports_tools": model.supports_tools if model else True,
+            "supports_vision": model.supports_vision if model else False,
             "max_output_tokens": model.max_output_tokens if model else None,
             "effective_params": effective_params,
             "fallback_model_uid": agent.fallback_model_uid,
@@ -541,7 +624,9 @@ async def build_agent_config_snapshot(
         "subagent_routing": subagent_routing,
         "subagents": subagents,
         "tools": tools,
+        "mcp_routing": mcp_routing,
         "mcp_servers": mcp_servers,
         "skills": skills,
+        "kb_routing": kb_routing,
         "knowledge_bases": knowledge_bases,
     }

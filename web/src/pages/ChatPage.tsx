@@ -6,6 +6,7 @@ import {
   Drawer,
   Empty,
   Input,
+  Modal,
   Popover,
   Progress,
   Select,
@@ -16,6 +17,7 @@ import {
 } from "antd";
 import {
   ArrowDown,
+  BookOpen,
   Bot,
   Brain,
   Check,
@@ -70,29 +72,29 @@ import {
   ApiError,
   createClientId,
   downloadArtifactText,
+  isEmbeddingModel,
   request,
+  uploadAttachment,
   type AgentItem,
   type ArtifactMeta,
+  type KbChunkItem,
+  type KbCitationItem,
   type KbSummaryItem,
   type McpSummaryItem,
   type MessageFeedback,
+  type MessagePartItem,
   type ModelConfigItem,
   type PlanTaskItem,
+  type RunToolInvocationItem,
   type RunTreeDetail,
   type SessionDetail,
   type SessionItem,
   type SessionMessageItem,
   type SkillSummaryItem,
   type TurnUsageMetrics,
+  type UploadedAttachment,
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
-
-interface ComposerAttachmentPreview {
-  id: string;
-  kind: "file" | "image";
-  name: string;
-  sizeBytes: number;
-}
 
 function formatDurationMs(ms: number | undefined): string {
   const val = Math.max(0, Math.round(ms || 0));
@@ -174,7 +176,15 @@ function PlanChecklist({ title, tasks }: { title: string; tasks: PlanTaskItem[] 
   );
 }
 
-function ReasoningPanel({ text, defaultOpen = false }: { text: string; defaultOpen?: boolean }) {
+function ReasoningPanel({
+  text,
+  defaultOpen = false,
+  streaming = false,
+}: {
+  text: string;
+  defaultOpen?: boolean;
+  streaming?: boolean;
+}) {
   const [open, setOpen] = useState(defaultOpen);
   if (!text.trim()) {
     return null;
@@ -184,11 +194,270 @@ function ReasoningPanel({ text, defaultOpen = false }: { text: string; defaultOp
       <div className="yp-process-header" onClick={() => setOpen((v) => !v)}>
         <Space size={6}>
           <Brain size={15} />
-          <span>思考过程</span>
+          <span>{streaming ? "正在思考…" : "思考过程"}</span>
+          {streaming ? <span className="yp-live-pulse-ring" aria-hidden="true" /> : null}
         </Space>
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </div>
       {open ? <div className="yp-reasoning-body">{text}</div> : null}
+    </div>
+  );
+}
+
+function LiveRunningIndicator({ live, hasRootPlan }: { live: LiveRunState; hasRootPlan: boolean }) {
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    const startAt = Date.now();
+    setElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [live.runUid]);
+
+  const runningTool = [...live.toolCalls].reverse().find((tc) => tc.state === "running");
+  const runningSub = live.subagents.find((s) => s.state === "running");
+
+  let phaseText = "正在连接模型并准备上下文…";
+  if (runningTool) {
+    const info = formatToolDisplay(runningTool.toolCallName);
+    phaseText = info.badge ? `正在调用 ${info.badge} / ${info.label}…` : `正在调用工具 ${info.label}…`;
+  } else if (runningSub) {
+    phaseText = `子 Agent「${runningSub.agentName}」协同处理中…`;
+  } else if (live.contentText) {
+    phaseText = "正在流式生成回复…";
+  } else if (live.reasoningText) {
+    phaseText = "正在深度思考…";
+  } else if (hasRootPlan) {
+    phaseText = "正在按步骤执行任务…";
+  }
+
+  return (
+    <div className="yp-live-status" role="status" aria-live="polite">
+      <span className="yp-live-dots" aria-hidden="true">
+        <span className="yp-live-dot" />
+        <span className="yp-live-dot" />
+        <span className="yp-live-dot" />
+      </span>
+      <span>{phaseText}</span>
+      {elapsedSec > 0 ? (
+        <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+          {elapsedSec}s
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function UserMessageFooter({ text, createTime }: { text: string; createTime?: string | null }) {
+  const { message } = AntdApp.useApp();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const timeHM = formatTimeHM(createTime);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    const ok = await copyToClipboard(text);
+    if (!ok) {
+      message.warning("复制失败，请手动选中复制");
+      return;
+    }
+    setCopied(true);
+    message.success("已复制消息内容");
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className={`yp-msg-user-meta${copied ? " is-visible" : ""}`}>
+      {timeHM ? (
+        <Tooltip title={createTime || timeHM}>
+          <span className="yp-msg-user-time yp-mono">{timeHM}</span>
+        </Tooltip>
+      ) : null}
+      <Tooltip title={copied ? "已复制" : "复制消息"}>
+        <button
+          type="button"
+          className={`yp-msg-action-btn${copied ? " active-copied" : ""}`}
+          style={{ height: 22, minWidth: 22, padding: "0 4px" }}
+          aria-label="复制消息"
+          disabled={!text}
+          onClick={handleCopy}
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+        </button>
+      </Tooltip>
+    </div>
+  );
+}
+
+function formatToolDisplay(toolName: string, toolSource?: string): { badge: string | null; badgeColor?: string; label: string } {
+  const mcpMatch = /^mcp_([^_]+)__(.+)$/.exec(toolName);
+  if (mcpMatch) {
+    return { badge: `MCP · ${mcpMatch[1]}`, badgeColor: "blue", label: mcpMatch[2] };
+  }
+  if (toolSource === "mcp_server" || toolName.startsWith("mcp_")) {
+    return { badge: "MCP", badgeColor: "blue", label: toolName };
+  }
+  if (toolSource === "custom_tool") {
+    return { badge: "HTTP", badgeColor: "cyan", label: toolName };
+  }
+  if (toolSource === "skill" || toolName === "load_skill") {
+    return { badge: "Skill", badgeColor: "purple", label: toolName };
+  }
+  if (toolSource === "knowledge_base" || toolName === "search_knowledge_base") {
+    return { badge: "知识库", badgeColor: "green", label: toolName };
+  }
+  return { badge: null, label: toolName };
+}
+
+function extractMessageCitations(parts?: MessagePartItem[] | null): KbCitationItem[] {
+  if (!parts || parts.length === 0) {
+    return [];
+  }
+  const result: KbCitationItem[] = [];
+  for (const part of parts) {
+    if (part.type === "kb_citations" && Array.isArray(part.items)) {
+      for (const item of part.items) {
+        if (item && typeof item.citation_index === "number" && item.doc_uid) {
+          result.push(item);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+/** 仅在非代码块区域将匹配已有编号的 [N] 转为可拦截锚点 [[N]](#yp-cite-N)。 */
+function injectCitationLinks(markdown: string, citations: KbCitationItem[]): string {
+  if (!markdown || citations.length === 0) {
+    return markdown;
+  }
+  const validIndices = new Set(citations.map((c) => c.citation_index));
+  const segments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) {
+        return seg;
+      }
+      return seg.replace(/\[(\d+)\](?!\()/g, (full, numStr: string) => {
+        const n = Number(numStr);
+        return validIndices.has(n) ? `[[${n}]](#yp-cite-${n})` : full;
+      });
+    })
+    .join("");
+}
+
+function MarkdownWithCitations({
+  content,
+  citations,
+  onOpenCitation,
+}: {
+  content: string;
+  citations: KbCitationItem[];
+  onOpenCitation: (cite: KbCitationItem) => void;
+}) {
+  const citeMap = useMemo(() => {
+    const map = new Map<number, KbCitationItem>();
+    for (const c of citations) {
+      map.set(c.citation_index, c);
+    }
+    return map;
+  }, [citations]);
+
+  const processed = useMemo(() => injectCitationLinks(content, citations), [content, citations]);
+
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      urlTransform={(url) => (url.startsWith("#yp-cite-") ? url : url)}
+      components={{
+        a: ({ href, children, ...rest }) => {
+          if (href && href.startsWith("#yp-cite-")) {
+            const idx = Number(href.slice("#yp-cite-".length));
+            const cite = citeMap.get(idx);
+            if (cite) {
+              const tipTitle = cite.section_title
+                ? `《${cite.doc_title}》 · ${cite.section_title}`
+                : `《${cite.doc_title}》 (${cite.filename})`;
+              return (
+                <Tooltip title={tipTitle}>
+                  <button
+                    type="button"
+                    className="yp-cite-badge"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenCitation(cite);
+                    }}
+                  >
+                    {idx}
+                  </button>
+                </Tooltip>
+              );
+            }
+          }
+          return (
+            <a href={href} target="_blank" rel="noreferrer" {...rest}>
+              {children}
+            </a>
+          );
+        },
+      }}
+    >
+      {processed}
+    </ReactMarkdown>
+  );
+}
+
+function CitationsFooter({
+  citations,
+  onOpenCitation,
+}: {
+  citations: KbCitationItem[];
+  onOpenCitation: (cite: KbCitationItem) => void;
+}) {
+  if (!citations.length) {
+    return null;
+  }
+  return (
+    <div className="yp-citations-box">
+      <div className="yp-citations-title">
+        <BookOpen size={13} />
+        <span>参考文档 ({citations.length})</span>
+      </div>
+      {citations.map((cite) => (
+        <button
+          key={`${cite.doc_uid}_${cite.chunk_index}_${cite.citation_index}`}
+          type="button"
+          className="yp-citation-row"
+          onClick={() => onOpenCitation(cite)}
+        >
+          <span className="yp-cite-badge" style={{ margin: "2px 0 0 0", flexShrink: 0 }}>
+            {cite.citation_index}
+          </span>
+          <div className="yp-citation-row-main">
+            <div className="yp-citation-row-title">
+              《{cite.doc_title}》
+              {cite.section_title ? ` · ${cite.section_title}` : ""}
+            </div>
+            <div className="yp-citation-row-meta yp-mono">
+              kb: {cite.kb_code} / {cite.filename} · #{cite.chunk_index}
+            </div>
+          </div>
+          <ChevronRight size={14} style={{ color: "var(--yp-color-text-muted)", flexShrink: 0, marginTop: 3 }} />
+        </button>
+      ))}
     </div>
   );
 }
@@ -199,22 +468,109 @@ function ToolCallChips({ calls }: { calls: LiveToolCall[] }) {
   }
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-      {calls.map((tc) => (
-        <div key={tc.toolCallId} className="yp-tool-chip">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-            <Space size={6}>
-              <Wrench size={13} />
-              <span className="yp-mono">{tc.toolCallName}</span>
-            </Space>
-            <StatusBadge value={tc.state} />
-          </div>
-          {tc.argsText ? (
-            <div className="yp-mono" style={{ marginTop: 4, color: "var(--yp-color-text-muted)", wordBreak: "break-all" }}>
-              入参：{tc.argsText.slice(0, 180)}
+      {calls.map((tc) => {
+        const info = formatToolDisplay(tc.toolCallName);
+        return (
+          <div key={tc.toolCallId} className="yp-tool-chip">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <Space size={6} wrap>
+                <Wrench size={13} />
+                {info.badge ? (
+                  <Tag color={info.badgeColor} style={{ marginInlineEnd: 0 }}>
+                    {info.badge}
+                  </Tag>
+                ) : null}
+                <span className="yp-mono">{info.label}</span>
+              </Space>
+              <StatusBadge value={tc.state} />
             </div>
+            {tc.argsText ? (
+              <div className="yp-mono" style={{ marginTop: 4, color: "var(--yp-color-text-muted)", wordBreak: "break-all" }}>
+                入参：{tc.argsText.slice(0, 180)}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function PersistedToolInvocationsPanel({ items }: { items: RunToolInvocationItem[] }) {
+  const mcpCount = items.filter((i) => i.tool_source === "mcp_server" || i.tool_name.startsWith("mcp_")).length;
+  const customCount = items.filter((i) => i.tool_source === "custom_tool").length;
+  const [open, setOpen] = useState(false);
+
+  if (!items.length) {
+    return null;
+  }
+
+  return (
+    <div className="yp-process-box">
+      <div className="yp-process-header" onClick={() => setOpen((v) => !v)}>
+        <Space size={6} wrap>
+          <Wrench size={14} />
+          <span>工具调用 ({items.length})</span>
+          {mcpCount > 0 ? (
+            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+              MCP × {mcpCount}
+            </Tag>
           ) : null}
+          {customCount > 0 ? (
+            <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+              HTTP × {customCount}
+            </Tag>
+          ) : null}
+        </Space>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      </div>
+      {open ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+          {items.map((inv) => {
+            const info = formatToolDisplay(inv.tool_name, inv.tool_source);
+            const argsPreview =
+              inv.arguments_json && Object.keys(inv.arguments_json).length > 0
+                ? JSON.stringify(inv.arguments_json).slice(0, 220)
+                : "";
+            return (
+              <div key={inv.invocation_uid} className="yp-tool-chip">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <Space size={6} wrap>
+                    {info.badge ? (
+                      <Tag color={info.badgeColor} style={{ marginInlineEnd: 0 }}>
+                        {info.badge}
+                      </Tag>
+                    ) : null}
+                    <span className="yp-mono" style={{ fontWeight: 500 }}>
+                      {info.label}
+                    </span>
+                  </Space>
+                  <Space size={6}>
+                    {typeof inv.duration_ms === "number" ? (
+                      <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                        {formatDurationMs(inv.duration_ms)}
+                      </span>
+                    ) : null}
+                    <StatusBadge value={inv.state} />
+                  </Space>
+                </div>
+                {argsPreview ? (
+                  <div className="yp-mono" style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)", wordBreak: "break-all" }}>
+                    入参：{argsPreview}
+                  </div>
+                ) : null}
+                {inv.error_message ? (
+                  <div style={{ marginTop: 4, fontSize: 11, color: "#dc2626" }}>错误：{inv.error_message}</div>
+                ) : inv.result_preview ? (
+                  <div className="yp-inspector-tool-preview" style={{ marginTop: 4 }}>
+                    结果：{inv.result_preview.slice(0, 240)}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
-      ))}
+      ) : null}
     </div>
   );
 }
@@ -814,9 +1170,15 @@ export default function ChatPage() {
     sessionUid: string;
     runUid: string | null;
     content: string;
+    attachments?: UploadedAttachment[];
   } | null>(null);
   const [live, setLive] = useState<LiveRunState>(createInitialLiveRunState);
   const [previewArt, setPreviewArt] = useState<{ meta: ArtifactMeta; content: string } | null>(null);
+  const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
+  const [previewCitation, setPreviewCitation] = useState<KbCitationItem | null>(null);
+  const [previewDocChunks, setPreviewDocChunks] = useState<KbChunkItem[]>([]);
+  const [loadingPreviewChunks, setLoadingPreviewChunks] = useState(false);
+  const activeCiteChunkRef = useRef<HTMLDivElement | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorRunUid, setInspectorRunUid] = useState<string | null>(null);
   const [inspectorLoading, setInspectorLoading] = useState(false);
@@ -827,10 +1189,12 @@ export default function ChatPage() {
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const isNearBottomRef = useRef<boolean>(true);
 
-  // Composer "+" 扩展交互预览状态
+  // Composer "+" 扩展与真实附件上传状态
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [plusSubTab, setPlusSubTab] = useState<"skills" | "mcp" | "kb" | null>(null);
-  const [previewAttachments, setPreviewAttachments] = useState<ComposerAttachmentPreview[]>([]);
+  const [uploadedAttachments, setUploadedAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [composerDragOver, setComposerDragOver] = useState(false);
   const [selectedSkillUids, setSelectedSkillUids] = useState<string[]>([]);
   const [selectedMcpUids, setSelectedMcpUids] = useState<string[]>([]);
   const [selectedKbUids, setSelectedKbUids] = useState<string[]>([]);
@@ -843,7 +1207,30 @@ export default function ChatPage() {
   const lastUserPromptRef = useRef<string>("");
   const initialSessionParamRef = useRef<string | null>(searchParams.get("session"));
 
-  const enabledModels = useMemo(() => models.filter((m) => m.is_enabled), [models]);
+  const enabledModels = useMemo(() => models.filter((m) => m.is_enabled && !isEmbeddingModel(m)), [models]);
+
+  const openCitationPreview = useCallback(async (cite: KbCitationItem) => {
+    setPreviewCitation(cite);
+    setPreviewDocChunks([]);
+    setLoadingPreviewChunks(true);
+    try {
+      const list = await request<KbChunkItem[]>(
+        `/api/v1/knowledge-bases/${cite.kb_uid}/documents/${cite.doc_uid}/chunks`,
+      );
+      setPreviewDocChunks(list);
+    } catch {
+      // 保留引用快照正文兜底展示
+      setPreviewDocChunks([]);
+    } finally {
+      setLoadingPreviewChunks(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (previewCitation && !loadingPreviewChunks && activeCiteChunkRef.current) {
+      activeCiteChunkRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [previewCitation, loadingPreviewChunks, previewDocChunks]);
 
   const loadSessions = useCallback(async () => {
     const list = await request<SessionItem[]>("/api/v1/sessions");
@@ -1076,10 +1463,12 @@ export default function ChatPage() {
     text: string,
     opts?: { triggerType?: string; resumedFromRunUid?: string | null },
   ) => {
-    const clean = text.trim();
-    if (!clean) {
+    const cleanText = text.trim();
+    const attachedForTurn = opts?.triggerType === "retry_continue" ? [] : [...uploadedAttachments];
+    if (!cleanText && attachedForTurn.length === 0) {
       return;
     }
+    const clean = cleanText || "请分析我上传的图片或附件内容。";
     let sessionUid = currentSessionUid;
     if (!sessionUid) {
       const created = await request<SessionItem>("/api/v1/sessions", {
@@ -1097,9 +1486,12 @@ export default function ChatPage() {
 
     lastUserPromptRef.current = clean;
     setDraft("");
+    if (attachedForTurn.length > 0) {
+      setUploadedAttachments([]);
+    }
     isNearBottomRef.current = true;
     setShowScrollToBottom(false);
-    setPendingUserMsg({ sessionUid, runUid: null, content: clean });
+    setPendingUserMsg({ sessionUid, runUid: null, content: clean, attachments: attachedForTurn });
     setLive({
       ...createInitialLiveRunState(),
       status: "streaming",
@@ -1124,6 +1516,10 @@ export default function ChatPage() {
             idempotency_key: createClientId("req"),
             trigger_type: opts?.triggerType || "user_message",
             resumed_from_run_uid: opts?.resumedFromRunUid || null,
+            extra_skill_uids: selectedSkillUids,
+            extra_mcp_uids: selectedMcpUids,
+            extra_kb_uids: selectedKbUids,
+            attachment_uids: attachedForTurn.map((a) => a.attachment_uid),
           },
         },
         signal: ctrl.signal,
@@ -1296,17 +1692,37 @@ export default function ChatPage() {
     [live.runUid, message, sessionDetail?.active_run_uid, sessionDetail?.last_run_uid],
   );
 
-  const handleFilePicked = (kind: "file" | "image", files: FileList | null) => {
-    if (!files || !files.length) return;
-    const added: ComposerAttachmentPreview[] = Array.from(files).map((f) => ({
-      id: createClientId(kind),
-      kind,
-      name: f.name,
-      sizeBytes: f.size,
-    }));
-    setPreviewAttachments((prev) => [...prev, ...added]);
+  const handleUploadFiles = async (files: File[] | FileList | null) => {
+    const list = files ? Array.from(files) : [];
+    if (!list.length) return;
     setPlusMenuOpen(false);
-    message.info(`已添加「${added[0].name}」（交互预览，文件上传解析即将开放）`);
+    setUploadingFiles(true);
+    let okCount = 0;
+    try {
+      for (const f of list) {
+        try {
+          const uploaded = await uploadAttachment(f, currentSessionUid);
+          setUploadedAttachments((prev) => [...prev, uploaded]);
+          okCount += 1;
+        } catch (err) {
+          message.error(err instanceof ApiError ? `${f.name}: ${err.message}` : `上传 ${f.name} 失败`);
+        }
+      }
+      if (okCount > 0) {
+        message.success(okCount === 1 ? `已上传「${list[0].name}」` : `已成功上传 ${okCount} 个文件`);
+      }
+    } finally {
+      setUploadingFiles(false);
+    }
+  };
+
+  const handleRemoveAttachment = async (attUid: string) => {
+    setUploadedAttachments((prev) => prev.filter((x) => x.attachment_uid !== attUid));
+    try {
+      await request(`/api/v1/attachments/${attUid}`, { method: "DELETE" });
+    } catch {
+      // 忽略清理异常
+    }
   };
 
   const toggleSelection = (list: string[], uid: string, setter: (next: string[]) => void) => {
@@ -1370,7 +1786,8 @@ export default function ChatPage() {
   };
 
   const hasComposerChips =
-    previewAttachments.length > 0 ||
+    uploadedAttachments.length > 0 ||
+    uploadingFiles ||
     selectedSkillUids.length > 0 ||
     selectedMcpUids.length > 0 ||
     selectedKbUids.length > 0;
@@ -1390,10 +1807,9 @@ export default function ChatPage() {
             <Paperclip size={15} />
             <div>
               <div className="yp-plus-menu-title">上传附件</div>
-              <div className="yp-plus-menu-desc">PDF / Markdown / 代码与文档</div>
+              <div className="yp-plus-menu-desc">PDF / DOCX / Markdown / 代码</div>
             </div>
           </Space>
-          <Tag style={{ marginInlineEnd: 0 }}>预览</Tag>
         </button>
 
         <button
@@ -1411,7 +1827,6 @@ export default function ChatPage() {
               <div className="yp-plus-menu-desc">截图 / 架构图多模态理解</div>
             </div>
           </Space>
-          <Tag style={{ marginInlineEnd: 0 }}>预览</Tag>
         </button>
 
         <button
@@ -1737,17 +2152,42 @@ export default function ChatPage() {
                     ) : null;
 
                   if (msg.role === "user") {
-                    const userTimeHM = formatTimeHM(msg.create_time);
+                    const attParts = (msg.parts_json || []).filter(
+                      (p): p is MessagePartItem & { attachment_uid: string; content_url: string; filename: string } =>
+                        p.type === "attachment" && Boolean(p.attachment_uid && p.content_url),
+                    );
                     return (
                       <Fragment key={msg.message_uid}>
                         {dateDivider}
                         <div className="yp-msg-user-wrap">
-                          <div className="yp-msg-user">{msg.content_text}</div>
-                          {userTimeHM ? (
-                            <Tooltip title={msg.create_time || userTimeHM}>
-                              <span className="yp-msg-user-time yp-mono">{userTimeHM}</span>
-                            </Tooltip>
+                          {attParts.length > 0 ? (
+                            <div className="yp-msg-attachments">
+                              {attParts.map((part) =>
+                                part.kind === "image" ? (
+                                  <img
+                                    key={part.attachment_uid}
+                                    src={part.content_url}
+                                    alt={part.filename}
+                                    className="yp-msg-image-thumb"
+                                    onClick={() => setPreviewImage({ url: part.content_url, name: part.filename })}
+                                  />
+                                ) : (
+                                  <a
+                                    key={part.attachment_uid}
+                                    href={part.content_url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="yp-msg-file-pill"
+                                  >
+                                    <Paperclip size={12} />
+                                    <span>{part.filename}</span>
+                                  </a>
+                                ),
+                              )}
+                            </div>
                           ) : null}
+                          <div className="yp-msg-user">{msg.content_text}</div>
+                          <UserMessageFooter text={msg.content_text || ""} createTime={msg.create_time} />
                         </div>
                       </Fragment>
                     );
@@ -1759,6 +2199,9 @@ export default function ChatPage() {
                   const msgPlan =
                     (msg.run_uid && (live.plans[msg.run_uid] || sessionDetail?.plans?.[msg.run_uid])) || undefined;
                   const turnPrompt = findPromptForAssistantMessage(allMessages, msgIndex, msg);
+                  const persistedCitations = extractMessageCitations(msg.parts_json);
+                  const msgCitations =
+                    persistedCitations.length > 0 ? persistedCitations : isLiveRunMsg ? live.citations : [];
                   return (
                     <Fragment key={msg.message_uid}>
                       {dateDivider}
@@ -1767,7 +2210,11 @@ export default function ChatPage() {
                           <PlanChecklist title={`${msgPlan.agent_name} · 任务拆解与进度`} tasks={msgPlan.tasks} />
                         ) : null}
                         {msg.reasoning_text ? <ReasoningPanel text={msg.reasoning_text} /> : null}
-                        {isLiveRunMsg ? <ToolCallChips calls={live.toolCalls} /> : null}
+                        {isLiveRunMsg && live.toolCalls.length > 0 ? (
+                          <ToolCallChips calls={live.toolCalls} />
+                        ) : msg.run_uid && sessionDetail?.tool_invocations?.[msg.run_uid]?.length ? (
+                          <PersistedToolInvocationsPanel items={sessionDetail.tool_invocations[msg.run_uid]} />
+                        ) : null}
                         {isLiveRunMsg
                           ? live.subagents.map((sub) => (
                               <SubagentSection key={sub.subagentRunId} sub={sub} plans={live.plans} />
@@ -1777,8 +2224,13 @@ export default function ChatPage() {
                           <StatusBadge value={msg.state} />
                         ) : null}
                         <div className="yp-markdown">
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content_text || ""}</ReactMarkdown>
+                          <MarkdownWithCitations
+                            content={msg.content_text || ""}
+                            citations={msgCitations}
+                            onOpenCitation={openCitationPreview}
+                          />
                         </div>
+                        <CitationsFooter citations={msgCitations} onOpenCitation={openCitationPreview} />
                         <MessageActionBar
                           msg={msg}
                           sessionUid={currentSessionUid}
@@ -1807,21 +2259,55 @@ export default function ChatPage() {
               })()}
 
               {showPendingUserMsg && pendingUserMsg ? (
-                <div className="yp-msg-user">{pendingUserMsg.content}</div>
+                <div className="yp-msg-user-wrap">
+                  {pendingUserMsg.attachments?.length ? (
+                    <div className="yp-msg-attachments">
+                      {pendingUserMsg.attachments.map((att) =>
+                        att.kind === "image" ? (
+                          <img
+                            key={att.attachment_uid}
+                            src={att.content_url}
+                            alt={att.filename}
+                            className="yp-msg-image-thumb"
+                            onClick={() => setPreviewImage({ url: att.content_url, name: att.filename })}
+                          />
+                        ) : (
+                          <span key={att.attachment_uid} className="yp-msg-file-pill">
+                            <Paperclip size={12} />
+                            <span>{att.filename}</span>
+                          </span>
+                        ),
+                      )}
+                    </div>
+                  ) : null}
+                  <div className="yp-msg-user">{pendingUserMsg.content}</div>
+                </div>
               ) : null}
 
               {live.status !== "idle" && !hasPersistedLiveAssistant ? (
                 <div className="yp-msg-assistant">
                   {rootPlan ? <PlanChecklist title={`${rootPlan.agent_name} · 任务拆解与进度`} tasks={rootPlan.tasks} /> : null}
-                  <ReasoningPanel text={live.reasoningText} defaultOpen={live.status === "streaming"} />
+                  <ReasoningPanel
+                    text={live.reasoningText}
+                    defaultOpen={live.status === "streaming"}
+                    streaming={live.status === "streaming" && !live.contentText}
+                  />
                   <ToolCallChips calls={live.toolCalls} />
                   {live.subagents.map((sub) => (
                     <SubagentSection key={sub.subagentRunId} sub={sub} plans={live.plans} />
                   ))}
                   {live.contentText ? (
                     <div className="yp-markdown">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{live.contentText}</ReactMarkdown>
+                      <MarkdownWithCitations
+                        content={live.contentText}
+                        citations={live.citations}
+                        onOpenCitation={openCitationPreview}
+                      />
                     </div>
+                  ) : null}
+                  <CitationsFooter citations={live.citations} onOpenCitation={openCitationPreview} />
+                  {live.status === "streaming" ? (
+                    <LiveRunningIndicator live={live} hasRootPlan={Boolean(rootPlan)} />
                   ) : null}
                 </div>
               ) : null}
@@ -1934,7 +2420,7 @@ export default function ChatPage() {
             multiple
             style={{ display: "none" }}
             onChange={(ev) => {
-              handleFilePicked("file", ev.target.files);
+              void handleUploadFiles(ev.target.files);
               ev.target.value = "";
             }}
           />
@@ -1945,28 +2431,57 @@ export default function ChatPage() {
             multiple
             style={{ display: "none" }}
             onChange={(ev) => {
-              handleFilePicked("image", ev.target.files);
+              void handleUploadFiles(ev.target.files);
               ev.target.value = "";
             }}
           />
 
-          <div className="yp-chat-composer">
+          <div
+            className={`yp-chat-composer${composerDragOver ? " is-dragover" : ""}`}
+            onDragOver={(ev) => {
+              ev.preventDefault();
+              setComposerDragOver(true);
+            }}
+            onDragLeave={() => setComposerDragOver(false)}
+            onDrop={(ev) => {
+              ev.preventDefault();
+              setComposerDragOver(false);
+              if (ev.dataTransfer.files?.length) {
+                void handleUploadFiles(ev.dataTransfer.files);
+              }
+            }}
+          >
             {hasComposerChips ? (
               <div className="yp-composer-chips">
-                {previewAttachments.map((att) => (
-                  <span key={att.id} className="yp-composer-chip">
-                    {att.kind === "image" ? <ImageIcon size={12} /> : <Paperclip size={12} />}
-                    <span>{att.name}</span>
+                {uploadedAttachments.map((att) => (
+                  <span key={att.attachment_uid} className="yp-composer-chip">
+                    {att.kind === "image" ? (
+                      <img
+                        src={att.content_url}
+                        alt={att.filename}
+                        className="yp-composer-thumb"
+                        onClick={() => setPreviewImage({ url: att.content_url, name: att.filename })}
+                      />
+                    ) : (
+                      <Paperclip size={12} />
+                    )}
+                    <span>{att.filename}</span>
                     <button
                       type="button"
                       className="yp-composer-chip-close"
                       aria-label="移除"
-                      onClick={() => setPreviewAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                      onClick={() => void handleRemoveAttachment(att.attachment_uid)}
                     >
                       <X size={12} />
                     </button>
                   </span>
                 ))}
+                {uploadingFiles ? (
+                  <span className="yp-composer-chip">
+                    <Spin size="small" />
+                    <span>正在上传解析…</span>
+                  </span>
+                ) : null}
                 {selectedSkillUids.map((uid) => {
                   const sk = skills.find((s) => s.skill_uid === uid);
                   return (
@@ -2025,9 +2540,23 @@ export default function ChatPage() {
               ref={composerRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder="输入任务目标（Enter 发送，Shift + Enter 换行；点击左下角 + 可展开附件、技能与 MCP 连接器）"
+              placeholder="输入任务目标（Enter 发送，Shift + Enter 换行；支持拖拽文件或粘贴截图，点击 + 可展开附件、技能与 MCP）"
               autoSize={{ minRows: 2, maxRows: 6 }}
               variant="borderless"
+              onPaste={(ev) => {
+                const items = ev.clipboardData?.items;
+                if (!items) return;
+                const pastedFiles: File[] = [];
+                for (const item of Array.from(items)) {
+                  if (item.kind === "file") {
+                    const f = item.getAsFile();
+                    if (f) pastedFiles.push(f);
+                  }
+                }
+                if (pastedFiles.length > 0) {
+                  void handleUploadFiles(pastedFiles);
+                }
+              }}
               onPressEnter={(ev) => {
                 if (!ev.shiftKey && !ev.nativeEvent.isComposing) {
                   ev.preventDefault();
@@ -2093,8 +2622,8 @@ export default function ChatPage() {
                 <Button
                   type="primary"
                   icon={<Send size={14} />}
-                  loading={live.status === "streaming"}
-                  disabled={!draft.trim()}
+                  loading={live.status === "streaming" || uploadingFiles}
+                  disabled={!draft.trim() && uploadedAttachments.length === 0}
                   onClick={() => runAgUiSubmit(draft)}
                 >
                   发送
@@ -2104,6 +2633,22 @@ export default function ChatPage() {
           </div>
         </div>
       </section>
+
+      <Modal
+        title={previewImage?.name || "图片预览"}
+        open={Boolean(previewImage)}
+        footer={null}
+        onCancel={() => setPreviewImage(null)}
+        width={760}
+      >
+        {previewImage ? (
+          <img
+            src={previewImage.url}
+            alt={previewImage.name}
+            style={{ width: "100%", maxHeight: "72vh", objectFit: "contain", borderRadius: 6 }}
+          />
+        ) : null}
+      </Modal>
 
       <Drawer
         title={previewArt?.meta.name || "产物预览"}
@@ -2172,6 +2717,92 @@ export default function ChatPage() {
                   </div>
                 ))}
               </div>
+
+              {inspectorTree.mcp_routing ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    MCP 路由决策（必选 {inspectorTree.mcp_routing.pinned_count} · 自动匹配{" "}
+                    {inspectorTree.mcp_routing.auto_matched_count} · 跳过 {inspectorTree.mcp_routing.skipped_count}）
+                  </div>
+                  {inspectorTree.mcp_routing.items.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      本轮未命中需要挂载的外部 MCP（零额外握手开销）
+                    </div>
+                  ) : (
+                    inspectorTree.mcp_routing.items.map((item) => {
+                      const srcMap: Record<string, { label: string; color?: string }> = {
+                        pinned_user: { label: "手动勾选", color: "blue" },
+                        agent_bound: { label: "Agent 绑定", color: "purple" },
+                        auto_matched: { label: "自动匹配", color: "green" },
+                      };
+                      const meta = srcMap[item.match_source] || { label: item.match_source };
+                      return (
+                        <div key={item.mcp_uid} className="yp-inspector-run-row">
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{item.name}</span>
+                              <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                {meta.label}
+                              </Tag>
+                            </Space>
+                            {item.match_reasons?.length ? (
+                              <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                {item.match_reasons.join(" · ")}
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {item.code}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
+
+              {inspectorTree.kb_routing ? (
+                <div className="yp-inspector-section">
+                  <div className="yp-inspector-section-title">
+                    知识库路由决策（必选 {inspectorTree.kb_routing.pinned_count} · 自动匹配{" "}
+                    {inspectorTree.kb_routing.auto_matched_count} · 跳过 {inspectorTree.kb_routing.skipped_count}）
+                  </div>
+                  {inspectorTree.kb_routing.items.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                      本轮未命中需要挂载的知识库（不注入检索工具）
+                    </div>
+                  ) : (
+                    inspectorTree.kb_routing.items.map((item) => {
+                      const srcMap: Record<string, { label: string; color?: string }> = {
+                        pinned_user: { label: "手动勾选", color: "blue" },
+                        agent_bound: { label: "Agent 绑定", color: "purple" },
+                        auto_matched: { label: "自动匹配", color: "green" },
+                      };
+                      const meta = srcMap[item.match_source] || { label: item.match_source };
+                      return (
+                        <div key={item.kb_uid} className="yp-inspector-run-row">
+                          <div style={{ minWidth: 0 }}>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{item.name}</span>
+                              <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                {meta.label}
+                              </Tag>
+                            </Space>
+                            {item.match_reasons?.length ? (
+                              <div style={{ fontSize: 11, color: "var(--yp-color-text-muted)", marginTop: 2 }}>
+                                {item.match_reasons.join(" · ")}
+                              </div>
+                            ) : null}
+                          </div>
+                          <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                            {item.code}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : null}
 
               {inspectorTree.plan_tasks.length > 0 ? (
                 <div className="yp-inspector-section">
@@ -2257,6 +2888,107 @@ export default function ChatPage() {
             ))
           )}
         </div>
+      </Drawer>
+
+      <Drawer
+        title={
+          previewCitation ? (
+            <Space size={8}>
+              <span className="yp-cite-badge" style={{ margin: 0 }}>
+                {previewCitation.citation_index}
+              </span>
+              <span>《{previewCitation.doc_title}》</span>
+            </Space>
+          ) : (
+            "知识库原文预览"
+          )
+        }
+        open={Boolean(previewCitation)}
+        onClose={() => setPreviewCitation(null)}
+        width={660}
+      >
+        {previewCitation ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="yp-inspector-section" style={{ gap: 6 }}>
+              {previewCitation.section_title ? (
+                <div style={{ fontWeight: 600, fontSize: 14 }}>{previewCitation.section_title}</div>
+              ) : null}
+              <Space size={6} wrap>
+                <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                  {previewCitation.kb_name}
+                </Tag>
+                <Tag className="yp-mono" style={{ marginInlineEnd: 0 }}>
+                  {previewCitation.filename} · #{previewCitation.chunk_index}
+                </Tag>
+                <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                  综合 {previewCitation.score.toFixed(3)}
+                  {typeof previewCitation.semantic_score === "number"
+                    ? ` · 语义 ${previewCitation.semantic_score.toFixed(3)}`
+                    : ""}
+                  {typeof previewCitation.keyword_score === "number"
+                    ? ` · 关键词 ${previewCitation.keyword_score.toFixed(3)}`
+                    : ""}
+                </span>
+              </Space>
+            </div>
+
+            {loadingPreviewChunks ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="yp-cite-chunk-card yp-cite-chunk-card--active">
+                  <Space size={6}>
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                      引用命中段落 · #{previewCitation.chunk_index}
+                    </Tag>
+                  </Space>
+                  <div style={{ fontSize: 13, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>
+                    {previewCitation.content_text}
+                  </div>
+                </div>
+                <div style={{ textAlign: "center", padding: "8px 0", color: "var(--yp-color-text-muted)", fontSize: 12 }}>
+                  <Spin size="small" /> 正在加载完整文档上下文...
+                </div>
+              </div>
+            ) : previewDocChunks.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  文档全文共 {previewDocChunks.length} 个段落，已自动定位并高亮本次引用来源：
+                </div>
+                {previewDocChunks.map((ch) => {
+                  const isHit =
+                    ch.chunk_uid === previewCitation.chunk_uid || ch.chunk_index === previewCitation.chunk_index;
+                  return (
+                    <div
+                      key={ch.chunk_uid}
+                      ref={isHit ? activeCiteChunkRef : undefined}
+                      className={`yp-cite-chunk-card${isHit ? " yp-cite-chunk-card--active" : ""}`}
+                    >
+                      <Space size={6}>
+                        <Tag color={isHit ? "blue" : "default"} className="yp-mono" style={{ marginInlineEnd: 0 }}>
+                          #{ch.chunk_index}
+                        </Tag>
+                        {isHit ? (
+                          <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                            本次引用段落
+                          </Tag>
+                        ) : null}
+                      </Space>
+                      <div style={{ fontSize: 13, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{ch.content_text}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="yp-cite-chunk-card yp-cite-chunk-card--active">
+                <Tag color="blue" className="yp-mono" style={{ alignSelf: "flex-start", marginInlineEnd: 0 }}>
+                  #{previewCitation.chunk_index} · 引用原文
+                </Tag>
+                <div style={{ fontSize: 13, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>
+                  {previewCitation.content_text}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : null}
       </Drawer>
     </div>
   );

@@ -219,13 +219,27 @@ def _build_provider_models_request(item: ModelProvider, api_key: str) -> tuple[s
     return url, headers, params
 
 
-def _infer_model_capabilities(model_code: str) -> tuple[bool, bool, bool]:
-    """根据模型标识启发式推断思考流、工具调用与视觉理解能力。"""
+_EMBEDDING_HINTS = (
+    "embedding",
+    "embed",
+    "bge-",
+    "bge_",
+    "gte-",
+    "e5-",
+    "m3e",
+)
+
+
+def _infer_model_capabilities(model_code: str) -> tuple[bool, bool, bool, bool]:
+    """根据模型标识启发式推断思考流、工具调用、视觉理解与向量 Embedding 能力。"""
     mid = model_code.lower()
+    is_embedding = any(token in mid for token in _EMBEDDING_HINTS)
+    if is_embedding:
+        return False, False, False, True
     supports_reasoning = any(token in mid for token in _REASONING_HINTS)
     supports_vision = any(token in mid for token in _VISION_HINTS)
     supports_tools = not any(token in mid for token in _NON_TOOL_HINTS)
-    return supports_reasoning, supports_tools, supports_vision
+    return supports_reasoning, supports_tools, supports_vision, False
 
 
 def _parse_discovered_models(provider_type: str, payload: Any) -> list[dict[str, Any]]:
@@ -264,7 +278,7 @@ def _parse_discovered_models(provider_type: str, payload: Any) -> list[dict[str,
         if not model_code or model_code in seen:
             continue
         seen.add(model_code)
-        supports_reasoning, supports_tools, supports_vision = _infer_model_capabilities(model_code)
+        supports_reasoning, supports_tools, supports_vision, is_embedding = _infer_model_capabilities(model_code)
         parsed.append(
             {
                 "model_code": model_code,
@@ -273,6 +287,7 @@ def _parse_discovered_models(provider_type: str, payload: Any) -> list[dict[str,
                 "supports_reasoning": supports_reasoning,
                 "supports_tools": supports_tools,
                 "supports_vision": supports_vision,
+                "is_embedding": is_embedding,
             }
         )
 

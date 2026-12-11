@@ -53,6 +53,10 @@ async def ag_ui_run(
         resumed_from_run_uid=forwarded.resumed_from_run_uid,
         requested_run_uid=payload.runId,
         resume_entries=resume_list,
+        extra_skill_uids=forwarded.extra_skill_uids,
+        extra_mcp_uids=forwarded.extra_mcp_uids,
+        extra_kb_uids=forwarded.extra_kb_uids,
+        attachment_uids=forwarded.attachment_uids,
     )
 
     return StreamingResponse(

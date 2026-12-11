@@ -5,6 +5,7 @@
 import asyncio
 import json
 import time
+from contextlib import AsyncExitStack
 from typing import Any
 
 import shortuuid
@@ -34,7 +35,10 @@ from app.models.runs.agent_run import AgentRun
 from app.models.runs.run_interrupt import RunInterrupt
 from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
+from app.models.sessions.attachment import Attachment
 from app.models.sessions.session_message import SessionMessage
+from app.services.attachments.attachment_service import read_attachment_bytes
+from app.services.knowledge import rag_service
 from app.runtime.engine.agent_factory import (
     build_pydantic_ai_model,
     close_pydantic_ai_model,
@@ -47,6 +51,11 @@ from app.runtime.events import ag_ui_mapper
 from app.runtime.events.event_bus import run_event_bus
 from app.runtime.executor.run_executor import run_executor
 from app.runtime.harness.artifact_toolset import create_run_artifact
+from app.runtime.harness.external_toolsets import (
+    assemble_runtime_external_toolsets,
+    enter_external_toolsets,
+    resolve_tool_source,
+)
 from app.runtime.harness.planning_toolset import create_plan_tasks, update_plan_task
 from app.runtime.recovery.history_repair import repair_session_history
 from app.services.agents.agent_service import build_agent_config_snapshot
@@ -219,6 +228,78 @@ def _estimate_tokens(text: str) -> int:
     return max(1, est)
 
 
+def _prepare_multimodal_turn_input(
+    user_prompt: str,
+    attachments: list[Attachment] | None,
+    *,
+    supports_vision: bool,
+) -> tuple[Any, dict[str, int]]:
+    """将文本输入、参考文档正文与图片 BinaryContent 组装为 PydanticAI 多模态入参，并统计真实字节与 Token。"""
+    stats: dict[str, int] = {
+        "att_tokens": 0,
+        "att_bytes": 0,
+        "att_count": 0,
+        "img_tokens": 0,
+        "img_bytes": 0,
+        "img_count": 0,
+    }
+    if not attachments:
+        return user_prompt, stats
+
+    doc_blocks: list[str] = []
+    image_parts: list[Any] = []
+    unsupported_vision_notes: list[str] = []
+    total_doc_chars = 0
+    max_single_doc_chars = 16_000
+    max_total_doc_chars = 36_000
+
+    for att in attachments:
+        if att.kind == "image":
+            stats["img_count"] += 1
+            stats["img_bytes"] += int(att.size_bytes or 0)
+            stats["img_tokens"] += 768
+            if supports_vision:
+                try:
+                    from pydantic_ai import BinaryContent
+
+                    raw_bytes = read_attachment_bytes(att)
+                    image_parts.append(BinaryContent(data=raw_bytes, media_type=att.mime_type or "image/png"))
+                except Exception as exc:
+                    logger.warning(f"读取图片附件失败: attachment_uid={att.attachment_uid}, err={exc}")
+                    unsupported_vision_notes.append(f"[图片 {att.filename} 读取失败，已跳过]")
+            else:
+                unsupported_vision_notes.append(
+                    f"[系统提示：用户上传了图片「{att.filename}」，但当前模型未在「模型管理」开启支持视觉理解（Vision），请提示用户切换视觉模型或在模型目录中开启支持视觉理解。]"
+                )
+        else:
+            stats["att_count"] += 1
+            body = (att.extracted_text or "").strip()
+            if body:
+                remain = max(0, max_total_doc_chars - total_doc_chars)
+                clipped = body[: min(max_single_doc_chars, remain)]
+                if len(body) > len(clipped):
+                    clipped += "\n...[节选截断]"
+                total_doc_chars += len(clipped)
+                block = f"--- 参考附件：{att.filename} ({att.size_bytes} bytes) ---\n{clipped}"
+            else:
+                block = f"--- 参考附件：{att.filename}（暂未能提取纯文本，parse_status={att.parse_status}） ---"
+            doc_blocks.append(block)
+            stats["att_bytes"] += _estimate_bytes(block)
+            stats["att_tokens"] += _estimate_tokens(block)
+
+    text_sections: list[str] = []
+    if doc_blocks:
+        text_sections.append("【用户上传参考附件】\n" + "\n\n".join(doc_blocks))
+    if unsupported_vision_notes:
+        text_sections.append("\n".join(unsupported_vision_notes))
+    text_sections.append(user_prompt)
+    combined_text = "\n\n".join(s for s in text_sections if s)
+
+    if image_parts:
+        return [combined_text, *image_parts], stats
+    return combined_text, stats
+
+
 def _build_context_breakdown(
     *,
     snapshot: dict[str, Any],
@@ -227,6 +308,7 @@ def _build_context_breakdown(
     history_messages: list[SessionMessage],
     tool_result_texts: list[str],
     delegation_enabled: bool,
+    attachment_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """按系统提示、工具 Schema、历史及工具结果、当前输入、附件与图片预留拆解请求构成。"""
     model_cfg = snapshot.get("model") or {}
@@ -262,6 +344,14 @@ def _build_context_breakdown(
                 },
             ]
         )
+    if snapshot.get("knowledge_bases"):
+        builtin_schemas.append(
+            {
+                "name": "search_knowledge_base",
+                "description": "从已挂载的知识库中混合召回（语义向量 + 关键词 BM25）相关文档片段",
+                "parameters": {"query": "string", "kb_code": "string", "top_k": "integer"},
+            }
+        )
     bound_tools = snapshot.get("tools") or []
     all_tool_schemas = builtin_schemas + [
         {
@@ -288,17 +378,24 @@ def _build_context_breakdown(
     hist_tokens = _estimate_tokens(history_text)
     input_bytes = _estimate_bytes(user_prompt)
     input_tokens = _estimate_tokens(user_prompt)
+    att_stats = attachment_stats or {}
+    att_tokens = int(att_stats.get("att_tokens") or 0)
+    att_bytes = int(att_stats.get("att_bytes") or 0)
+    att_count = int(att_stats.get("att_count") or 0)
+    img_tokens = int(att_stats.get("img_tokens") or 0)
+    img_bytes = int(att_stats.get("img_bytes") or 0)
+    img_count = int(att_stats.get("img_count") or 0)
 
     return {
-        "total_request_bytes": sys_bytes + tool_bytes + hist_bytes + input_bytes,
+        "total_request_bytes": sys_bytes + tool_bytes + hist_bytes + input_bytes + att_bytes + img_bytes,
         "input_limit_tokens": None,
         "output_reserved_tokens": model_cfg.get("max_output_tokens"),
         "system_prompt": {"tokens": sys_tokens, "bytes": sys_bytes},
         "tool_schemas": {"tokens": tool_tokens, "bytes": tool_bytes, "count": len(all_tool_schemas)},
         "history_and_tools": {"tokens": hist_tokens, "bytes": hist_bytes},
         "current_input": {"tokens": input_tokens, "bytes": input_bytes},
-        "attachments": {"tokens": 0, "bytes": 0, "count": 0},
-        "images": {"tokens": 0, "bytes": 0, "count": 0},
+        "attachments": {"tokens": att_tokens, "bytes": att_bytes, "count": att_count},
+        "images": {"tokens": img_tokens, "bytes": img_bytes, "count": img_count},
     }
 
 
@@ -505,6 +602,7 @@ async def _execute_demo_pipeline(
     resume_entries: list[dict[str, Any]] | None = None,
     history_messages: list[SessionMessage] | None = None,
     usage_sink: dict[str, Any] | None = None,
+    attachments: list[Attachment] | None = None,
 ) -> tuple[str, list[str], bool]:
     """本地演示模式执行链路：真实走完任务拆解、思考流、工具调用、子 Agent 递归协同、审批中断与失败恢复。"""
     turn_t0 = time.perf_counter()
@@ -945,6 +1043,11 @@ async def _execute_demo_pipeline(
     )
 
     model_cfg = snapshot.get("model") or {}
+    _, demo_att_stats = _prepare_multimodal_turn_input(
+        user_prompt,
+        attachments,
+        supports_vision=bool(model_cfg.get("supports_vision", True)),
+    )
     demo_instructions = compose_system_instructions(snapshot, is_subagent=is_subagent)
     demo_breakdown = _build_context_breakdown(
         snapshot=snapshot,
@@ -953,12 +1056,15 @@ async def _execute_demo_pipeline(
         history_messages=history_messages or [],
         tool_result_texts=[],
         delegation_enabled=bool(runtime_settings.get("enable_subagent_delegation", True) and not is_subagent),
+        attachment_stats=demo_att_stats,
     )
     est_in = (
         demo_breakdown["system_prompt"]["tokens"]
         + demo_breakdown["tool_schemas"]["tokens"]
         + demo_breakdown["history_and_tools"]["tokens"]
         + demo_breakdown["current_input"]["tokens"]
+        + demo_breakdown["attachments"]["tokens"]
+        + demo_breakdown["images"]["tokens"]
     )
     est_out = _estimate_tokens(final_text) + (_estimate_tokens(reasoning_text) if show_thinking else 0)
     demo_usage = {
@@ -1100,6 +1206,10 @@ def _extract_error_details(exc: BaseException, snapshot: dict[str, Any]) -> tupl
         "model_code": model_cfg.get("model_code"),
     }
 
+    if "client failed to connect" in str(exc).lower():
+        msg = f"外部 MCP 连接器连接失败（{cause_type}: {cause_msg}），请检查 MCP 端点网络配置后重试。"
+        return msg[:500], detail
+
     if _is_transient_connection_error(exc):
         cause_hint = f"{cause_type}: {cause_msg}" if cause_msg and cause_msg != str(exc).strip() else cause_type
         base_url = model_cfg.get("base_url")
@@ -1156,6 +1266,7 @@ async def _execute_real_pydantic_ai(
     ancestor_agent_uids: set[str] | None = None,
     subagent_semaphore: asyncio.Semaphore | None = None,
     usage_sink: dict[str, Any] | None = None,
+    attachments: list[Attachment] | None = None,
 ) -> tuple[str, list[str], bool]:
     """使用真实 PydanticAI Agent 执行流式推理、思考、任务拆解工具与子 Agent 委派。"""
     turn_t0 = time.perf_counter()
@@ -1196,6 +1307,8 @@ async def _execute_real_pydantic_ai(
     artifact_uids: list[str] = []
     created_artifacts_meta: list[dict[str, Any]] = []
     completed_tool_records: list[dict[str, str]] = []
+    collected_citations: list[dict[str, Any]] = []
+    citation_index_by_key: dict[tuple[str, int], int] = {}
     runtime_settings = snapshot.get("runtime_settings") or {}
     max_depth = int(runtime_settings.get("max_subagent_depth", 3))
     max_concurrent = min(max(int(runtime_settings.get("max_concurrent_subagents", 3)), 1), 3)
@@ -1210,7 +1323,16 @@ async def _execute_real_pydantic_ai(
     text_buf: list[str] = []
     reasoning_buf: list[str] = []
     result_output = ""
-    tool_starts: dict[str, tuple[str, float, Any]] = {}
+    tool_starts: dict[str, tuple[str, str, float, Any]] = {}
+    external_toolset_entries, tool_source_map, ext_warnings = await assemble_runtime_external_toolsets(snapshot)
+    for warn in ext_warnings:
+        logger.warning(f"外部工具装配告警: root_run_uid={root_run_uid}, msg={warn}")
+    on_demand_skills_map = {
+        str(s["code"]): s
+        for s in (snapshot.get("skills") or [])
+        if s.get("code") and s.get("load_mode") != "always_inject"
+    }
+    bound_kbs = [kb for kb in (snapshot.get("knowledge_bases") or []) if kb.get("kb_uid")]
 
     async def _close_open_reasoning() -> None:
         nonlocal reasoning_started
@@ -1229,8 +1351,130 @@ async def _execute_real_pydantic_ai(
             )
             reasoning_started = False
 
-    def _build_agent(model_obj: Any) -> Any:
-        ag = Agent(model=model_obj, instructions=instructions)
+    def _build_agent(model_obj: Any, active_toolsets: list[Any]) -> Any:
+        if active_toolsets:
+            ag = Agent(model=model_obj, instructions=instructions, toolsets=active_toolsets)
+        else:
+            ag = Agent(model=model_obj, instructions=instructions)
+
+        if on_demand_skills_map:
+
+            @ag.tool_plain
+            async def load_skill(skill_code: str) -> str:
+                """按技能编码按需加载完整技能指南（Markdown）。"""
+                sk = on_demand_skills_map.get(skill_code)
+                if not sk:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"未找到技能 {skill_code}",
+                            "available_skills": list(on_demand_skills_map.keys()),
+                        },
+                        ensure_ascii=False,
+                    )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "code": sk["code"],
+                        "name": sk.get("name") or sk["code"],
+                        "instructions_markdown": sk.get("instructions_markdown") or "",
+                    },
+                    ensure_ascii=False,
+                )
+
+        if bound_kbs:
+
+            @ag.tool_plain
+            async def search_knowledge_base(query: str, kb_code: str | None = None, top_k: int = 5) -> str:
+                """从已挂载的知识库中检索与 query 最相关的文档片段（支持语义向量 + 关键词混合召回）。"""
+                target_kbs = bound_kbs
+                if kb_code:
+                    filtered = [k for k in bound_kbs if kb_code in {k.get("code"), k.get("kb_uid"), k.get("name")}]
+                    if filtered:
+                        target_kbs = filtered
+                target_uids = [str(k["kb_uid"]) for k in target_kbs]
+                eff_top_k = max(1, min(int(top_k or target_kbs[0].get("top_k") or 5), 20))
+                eff_mode = str(target_kbs[0].get("retrieval_mode") or "hybrid") if len(target_kbs) == 1 else "hybrid"
+                eff_threshold = float(target_kbs[0].get("score_threshold") or 0.0) if len(target_kbs) == 1 else 0.0
+                try:
+                    async with AsyncSessionLocal() as db:
+                        res = await rag_service.retrieve_from_knowledge_bases(
+                            db,
+                            kb_uids=target_uids,
+                            query=query,
+                            top_k=eff_top_k,
+                            retrieval_mode=eff_mode,
+                            score_threshold=min(eff_threshold, 0.2),
+                        )
+                    tool_hits: list[dict[str, Any]] = []
+                    citations_updated = False
+                    for h in res["hits"]:
+                        key = (str(h["doc_uid"]), int(h["chunk_index"]))
+                        c_idx = citation_index_by_key.get(key)
+                        if c_idx is None:
+                            c_idx = len(collected_citations) + 1
+                            citation_index_by_key[key] = c_idx
+                            collected_citations.append(
+                                {
+                                    "citation_index": c_idx,
+                                    "kb_uid": h["kb_uid"],
+                                    "kb_code": h["kb_code"],
+                                    "kb_name": h["kb_name"],
+                                    "doc_uid": h["doc_uid"],
+                                    "filename": h["filename"],
+                                    "doc_title": h.get("doc_title") or h["filename"],
+                                    "section_title": h.get("section_title") or "",
+                                    "chunk_uid": h["chunk_uid"],
+                                    "chunk_index": h["chunk_index"],
+                                    "score": h["score"],
+                                    "semantic_score": h.get("semantic_score", 0.0),
+                                    "keyword_score": h.get("keyword_score", 0.0),
+                                    "content_text": h["content_text"],
+                                }
+                            )
+                            citations_updated = True
+                        tool_hits.append(
+                            {
+                                "citation_index": c_idx,
+                                "kb_name": h["kb_name"],
+                                "kb_code": h["kb_code"],
+                                "filename": h["filename"],
+                                "doc_title": h.get("doc_title") or h["filename"],
+                                "section_title": h.get("section_title") or "",
+                                "chunk_index": h["chunk_index"],
+                                "score": h["score"],
+                                "content_text": h["content_text"],
+                            }
+                        )
+                    if citations_updated and not is_subagent:
+                        await run_event_bus.publish(
+                            session_uid=session_uid,
+                            root_run_uid=root_run_uid,
+                            run_uid=run_uid,
+                            payload=ag_ui_mapper.state_delta(
+                                [{"op": "replace", "path": "/citations", "value": list(collected_citations)}]
+                            ),
+                        )
+                    return json.dumps(
+                        {
+                            "ok": True,
+                            "query": res["query"],
+                            "retrieval_mode": res["retrieval_mode"],
+                            "used_vector": res["used_vector"],
+                            "warning": res.get("warning"),
+                            "hits": tool_hits,
+                        },
+                        ensure_ascii=False,
+                    )
+                except Exception as exc:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"知识库检索失败（{type(exc).__name__}）：{str(exc)[:180]}",
+                            "hits": [],
+                        },
+                        ensure_ascii=False,
+                    )
 
         @ag.tool_plain
         async def create_plan(titles: list[str]) -> str:
@@ -1350,7 +1594,12 @@ async def _execute_real_pydantic_ai(
         return ag
 
     max_stream_attempts = min(max(int(provider_cfg.get("max_retries", 2)), 1), 2) + 1
-    current_prompt = user_prompt
+    multimodal_prompt, turn_att_stats = _prepare_multimodal_turn_input(
+        user_prompt,
+        attachments,
+        supports_vision=bool(model_cfg.get("supports_vision", False)),
+    )
+    current_prompt: Any = multimodal_prompt
 
     for attempt in range(max_stream_attempts):
         model = build_pydantic_ai_model(
@@ -1363,12 +1612,20 @@ async def _execute_real_pydantic_ai(
             max_retries=int(provider_cfg.get("max_retries", 2)),
             extra_headers=provider_cfg.get("extra_headers") or {},
         )
-        agent = _build_agent(model)
         try:
-            async with agent.run_stream_events(
-                current_prompt,
-                message_history=pydantic_history or None,
-            ) as events:
+            async with AsyncExitStack() as stack:
+                active_toolsets, enter_warnings = await enter_external_toolsets(stack, external_toolset_entries)
+                for w in enter_warnings:
+                    logger.warning(f"外部 MCP 运行期隔离告警: root_run_uid={root_run_uid}, msg={w}")
+                agent = _build_agent(model, active_toolsets)
+                if active_toolsets and hasattr(agent, "__aenter__"):
+                    await stack.enter_async_context(agent)
+                events = await stack.enter_async_context(
+                    agent.run_stream_events(
+                        current_prompt,
+                        message_history=pydantic_history or None,
+                    )
+                )
                 async for event in events:
                     if run_executor.is_cancelled(root_run_uid):
                         raise asyncio.CancelledError()
@@ -1459,7 +1716,7 @@ async def _execute_real_pydantic_ai(
                         tc_id = event.part.tool_call_id
                         tc_name = event.part.tool_name
                         tc_args = event.part.args_as_json_str()
-                        tool_starts[tc_id] = (tc_name, time.perf_counter(), shanghai_now(naive=True))
+                        tool_starts[tc_id] = (tc_name, tc_args or "", time.perf_counter(), shanghai_now(naive=True))
                         await run_event_bus.publish(
                             session_uid=session_uid,
                             root_run_uid=root_run_uid,
@@ -1483,7 +1740,17 @@ async def _execute_real_pydantic_ai(
                         tc_id = event.part.tool_call_id
                         raw_content = event.part.content
                         res_str = raw_content if isinstance(raw_content, str) else json.dumps(raw_content, ensure_ascii=False, default=str)
-                        tc_name, t0, started_at = tool_starts.pop(tc_id, (event.part.tool_name, time.perf_counter(), shanghai_now(naive=True)))
+                        tc_name, raw_args_str, t0, started_at = tool_starts.pop(
+                            tc_id, (event.part.tool_name, "", time.perf_counter(), shanghai_now(naive=True))
+                        )
+                        parsed_args: dict[str, Any] = {}
+                        if raw_args_str:
+                            try:
+                                loaded_args = json.loads(raw_args_str)
+                                if isinstance(loaded_args, dict):
+                                    parsed_args = loaded_args
+                            except json.JSONDecodeError:
+                                parsed_args = {"raw": raw_args_str[:500]}
                         duration_ms = int((time.perf_counter() - t0) * 1000)
                         completed_tool_records.append({"tool_name": tc_name, "result_preview": res_str[:240]})
                         async with AsyncSessionLocal() as db:
@@ -1496,10 +1763,10 @@ async def _execute_real_pydantic_ai(
                                     run_uid=run_uid,
                                     message_uid=assistant_msg_uid,
                                     tool_name=tc_name,
-                                    tool_source=ToolSourceType.BUILTIN_HARNESS,
+                                    tool_source=resolve_tool_source(tc_name, tool_source_map),
                                     state=ToolInvocationState.COMPLETED,
                                     requires_approval=False,
-                                    arguments_json={},
+                                    arguments_json=parsed_args,
                                     result_preview=res_str[:500],
                                     duration_ms=duration_ms,
                                     started_at=started_at,
@@ -1589,6 +1856,7 @@ async def _execute_real_pydantic_ai(
                     visibility=MessageVisibility.INTERNAL if is_subagent else MessageVisibility.PUBLIC,
                     content_text="\n\n".join(checkpoint_parts),
                     reasoning_text=partial_reasoning,
+                    parts_json=[{"type": "kb_citations", "items": collected_citations}] if collected_citations else None,
                     state=MessageState.INCOMPLETE,
                     message_uid=assistant_msg_uid,
                 )
@@ -1632,12 +1900,15 @@ async def _execute_real_pydantic_ai(
         history_messages=history_messages,
         tool_result_texts=[rec["result_preview"] for rec in completed_tool_records],
         delegation_enabled=bool(runtime_settings.get("enable_subagent_delegation", True) and depth < max_depth),
+        attachment_stats=turn_att_stats,
     )
     est_input_tokens = (
         breakdown["system_prompt"]["tokens"]
         + breakdown["tool_schemas"]["tokens"]
         + breakdown["history_and_tools"]["tokens"]
         + breakdown["current_input"]["tokens"]
+        + breakdown["attachments"]["tokens"]
+        + breakdown["images"]["tokens"]
     )
     est_output_tokens = _estimate_tokens(final_text) + _estimate_tokens(final_reasoning or "")
     has_actual_usage = captured_usage["total_tokens"] > 0 or captured_usage["input_tokens"] > 0 or captured_usage["output_tokens"] > 0
@@ -1670,6 +1941,7 @@ async def _execute_real_pydantic_ai(
         visibility=MessageVisibility.INTERNAL if is_subagent else MessageVisibility.PUBLIC,
         content_text=final_text,
         reasoning_text=final_reasoning,
+        parts_json=[{"type": "kb_citations", "items": collected_citations}] if collected_citations else None,
         message_uid=assistant_msg_uid,
         token_usage_json=usage_payload,
     )
@@ -1738,6 +2010,19 @@ async def execute_root_run(
         snapshot = run_row.agent_config_snapshot_json or {}
         thinking_mode = run_row.thinking_mode
         user_prompt = str((run_row.input_payload_json or {}).get("message") or "")
+        att_uids = list((run_row.input_payload_json or {}).get("attachment_uids") or [])
+        turn_attachments: list[Attachment] = []
+        if att_uids:
+            att_rows = (
+                await db.execute(
+                    select(Attachment).where(
+                        Attachment.attachment_uid.in_(att_uids),
+                        Attachment.is_deleted == 0,
+                    )
+                )
+            ).scalars().all()
+            by_uid = {a.attachment_uid: a for a in att_rows}
+            turn_attachments = [by_uid[u] for u in att_uids if u in by_uid]
         run_row.state = RunState.RUNNING
         if not run_row.started_at:
             run_row.started_at = shanghai_now(naive=True)
@@ -1782,6 +2067,7 @@ async def execute_root_run(
                 resume_entries=resume_entries,
                 history_messages=history,
                 usage_sink=root_usage,
+                attachments=turn_attachments,
             )
         else:
             summary, _, waiting_resume = await _execute_real_pydantic_ai(
@@ -1795,6 +2081,7 @@ async def execute_root_run(
                 is_subagent=False,
                 history_messages=history,
                 usage_sink=root_usage,
+                attachments=turn_attachments,
             )
 
         if waiting_resume:

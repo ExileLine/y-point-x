@@ -8,6 +8,8 @@ from app.models.agents.agent_profile import AgentProfile
 from app.models.aps_task import ApsTask
 from app.models.auth.api_key import ApiKey
 from app.models.knowledge.agent_kb_binding import AgentKbBinding
+from app.models.knowledge.kb_chunk import KbChunk
+from app.models.knowledge.kb_document import KbDocument
 from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
@@ -18,6 +20,7 @@ from app.models.runs.run_interrupt import RunInterrupt
 from app.models.runs.run_plan_task import RunPlanTask
 from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
+from app.models.sessions.attachment import Attachment
 from app.models.sessions.session_message import SessionMessage
 from app.models.skills.agent_skill_binding import AgentSkillBinding
 from app.models.skills.skill_definition import SkillDefinition
@@ -37,6 +40,9 @@ __all__ = [
     "AgentToolBinding",
     "ApiKey",
     "ApsTask",
+    "Attachment",
+    "KbChunk",
+    "KbDocument",
     "KnowledgeBase",
     "McpServer",
     "ModelConfig",

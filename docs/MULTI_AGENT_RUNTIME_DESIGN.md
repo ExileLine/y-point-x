@@ -1047,12 +1047,12 @@ Phase 1 已将运行时与配置解耦（通过 `agent_run.agent_config_snapshot
 
 ## 11. 最终落地与迭代变更记录（As-Built Summary）
 
-截至 2026-12-11，Phase 1 与 Phase 2 核心能力已全部落地并验证通过，以下记录实现阶段相对初版设计的关键演进：
+截至 2026-12-11，Phase 1、Phase 2 与 Phase 3（3A / 3B / 3C）核心能力已全部落地并验证通过，以下记录实现阶段相对初版设计的关键演进：
 
-1. **数据库统一前缀与实际表清单（共 22 张 `yp_*` 表）**：
-   - `app/models/base.py` 统一设置 `TABLE_PREFIX = "yp_"`，通过 3 个规范 Alembic 迁移（`645d6a1df0af` → `63a58f7673d8` → `d4ea484c477f`）维护。
+1. **数据库统一前缀与实际表清单（共 25 张 `yp_*` 表）**：
+   - `app/models/base.py` 统一设置 `TABLE_PREFIX = "yp_"`，通过 7 份规范 Alembic 迁移（`645d6a1df0af` → `63a58f7673d8` → `d4ea484c477f` → `7fdd341baf01` → `d0ee88568eb0` → `e9799d00a1f6` → `168de747305d`）维护。
    - **已移除**：`yp_agent_version_snapshot`、`yp_agent_subagent_binding`，以及 `role_type`、`publish_state`、`published_at`、`subagent_selection_mode`、`context_window` 等冗余字段。
-   - **已新增**：`yp_api_key`（程序化 API Key 鉴权表）、`yp_session_message.feedback_json`（助手回复点赞/点踩与原因持久化）。
+   - **已新增**：`yp_api_key`（程序化 API Key 鉴权表）、`yp_session_message.feedback_json`（助手回复点赞/点踩与原因持久化）、`yp_attachment`（多模态图片与文档附件表）、`yp_kb_document` / `yp_kb_chunk`（知识库文档与切片向量表），以及 `yp_mcp_server.allow_auto_match`、`yp_knowledge_base.allow_auto_match` 自动路由开关。
 2. **动态多 Agent 协同**：
    - 启动时自动幂等初始化全局唯一默认主 Agent（`agt_default_coordinator`），其余业务 Agent 均平等配置、保存即生效。
    - 新增 `app/runtime/engine/subagent_matcher.py` 两阶段动态匹配器，对话时按用户 `message` 实时匹配可用业务 Agent 并委派，内置防循环委派（`ancestor_agent_uids`）与每根 Run 并发限流信号量。
@@ -1062,6 +1062,11 @@ Phase 1 已将运行时与配置解耦（通过 `agent_run.agent_config_snapshot
    - 会话令牌采用 SHA-256 哈希键存入 Redis（`yp:auth:token:{hash}`），支持 7 天滑动续期与 `HttpOnly; SameSite=Lax` Cookie（`yp_session`），彻底移除 URL `?token=` 传参。
    - 新增独立程序化 `yp_sk_` API Key 体系（`/api/v1/auth/api-keys`），支持 `Authorization: Bearer yp_sk_...` 与 `X-API-Key`。
 5. **可观测性与极简对话工作台**：
-   - 支持单轮 `model_uid` 与思考模式切换、会话累计轮次/耗时/Token、每轮 `context_breakdown` 请求构成明细、回复底部操作栏（复制/重生成/点赞点踩/朗读/引用追问/导出 Markdown/历史 Run 树轨迹检查）、Agent 卡片/表格双视图、模型供应商多协议自动发现与完整 CRUD、深浅主题与双侧栏折叠。
-6. **Phase 3 待落地项**：
-   - 远端 MCP Server 真实客户端连接与工具执行、知识库 RAG 文档解析与检索管道、对话框 `+` 附件/图片多模态真实上传、前端 API Key 管理页。
+   - 支持单轮 `model_uid` 与思考模式切换、会话累计轮次/耗时/Token、每轮 `context_breakdown` 请求构成明细、回复底部操作栏（复制/重生成/点赞点踩/朗读/引用追问/导出 Markdown/历史 Run 树轨迹检查）、用户消息复制与流式运行态动效、Agent 卡片/表格双视图、模型供应商多协议自动发现与完整 CRUD、深浅主题与双侧栏折叠。
+6. **Phase 3A / 3B / 3C 全链路落地**：
+   - **Phase 3A（真实 MCP + 自定义 HTTP 工具 + 两层路由）**：`app/runtime/harness/external_toolsets.py` 基于 PydanticAI `MCPToolset` / `FastMCPClient` 支持 Streamable HTTP / SSE / stdio 与自定义 HTTP `Tool.from_schema`；`app/runtime/engine/mcp_matcher.py` 实现「手动勾选/Agent 绑定必选 + 消息自动匹配 Top-2」两层路由与单节点不可达自动熔断隔离，并在 Run Inspector 透明展示 `mcp_routing`。
+   - **Phase 3B（真实附件解析 + 多模态视觉）**：`app/services/attachments/attachment_service.py` 与 `/api/v1/attachments` 支持 TXT/MD/代码/DOCX/PDF 正文提取与图片校验，通过 PydanticAI `BinaryContent` 透传多模态视觉输入并统计真实 `attachments` / `images` 字节与 Token，前端支持拖拽上传、截图 `Cmd+V` 粘贴与图片大图预览。
+   - **Phase 3C（知识库 RAG + 本地 Ollama Embedding + 两层路由 + 原文引用溯源）**：`app/services/knowledge/rag_service.py` 实现段落智能切分、OpenAI 兼容 `/v1/embeddings`（实测打通本地 Ollama `embeddinggemma:latest` 768 维向量）+ 中英双语 BM25 混合召回及无向量自动降级；`app/runtime/engine/kb_matcher.py` 实现知识库两层决策路由与 Run Inspector `kb_routing` 展示；运行时通过 `search_knowledge_base` 沉淀 `kb_citations`，前端渲染正文内联可点击 `[1]` 角标、底部「参考文档」来源区及右侧全文上下文高亮定位预览抽屉。
+   - 自动化测试已覆盖 **44 项**后端单测与集成测试（`tests/test_multi_agent_runtime.py`）。
+7. **Phase 4 后续规划**：
+   - Skills 两层自动路由、高危自定义 HTTP/MCP 工具真实人机审批暂停/恢复、长会话自动上下文压缩（Context Compaction）、前端 API Key 管理页与生产部署脚本（Docker Compose / PostgreSQL / Redis）。

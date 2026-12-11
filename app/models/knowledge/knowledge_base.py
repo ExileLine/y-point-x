@@ -2,7 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : knowledge_base.py
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, String
+from sqlalchemy import BigInteger, Boolean, Index, Integer, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import KnowledgeBaseState, KnowledgeRetrievalMode
@@ -27,6 +27,13 @@ class KnowledgeBase(CustomBaseModel):
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="知识库名称")
     description: Mapped[str] = mapped_column(String(512), nullable=False, default="", comment="内容领域描述")
     state: Mapped[str] = mapped_column(String(32), nullable=False, default=KnowledgeBaseState.EMPTY, comment="索引就绪状态")
+    allow_auto_match: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("1"),
+        comment="是否允许对话按用户消息自动匹配挂载",
+    )
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
     embedding_model_uid: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="关联 Embedding 模型 UID")
     default_retrieval_mode: Mapped[str] = mapped_column(

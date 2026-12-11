@@ -55,6 +55,7 @@ class KnowledgeBaseCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=128, description="知识库名称", examples=["架构文档库"])
     description: str = Field(default="", max_length=512, description="内容领域描述", examples=["系统设计文档"])
     state: KnowledgeBaseState = Field(default=KnowledgeBaseState.READY, description="就绪状态", examples=[KnowledgeBaseState.READY])
+    allow_auto_match: bool = Field(default=True, description="是否允许对话自动匹配", examples=[True])
     is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
     embedding_model_uid: str | None = Field(default=None, max_length=64, description="Embedding 模型 UID", examples=[None])
     default_retrieval_mode: KnowledgeRetrievalMode = Field(
@@ -70,6 +71,7 @@ class KnowledgeBaseUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128, description="知识库名称", examples=["架构文档库"])
     description: str | None = Field(default=None, max_length=512, description="内容领域描述", examples=["系统设计文档"])
     state: KnowledgeBaseState | None = Field(default=None, description="就绪状态", examples=[KnowledgeBaseState.READY])
+    allow_auto_match: bool | None = Field(default=None, description="是否允许对话自动匹配", examples=[True])
     is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
     embedding_model_uid: str | None = Field(default=None, max_length=64, description="Embedding 模型 UID", examples=[None])
     default_retrieval_mode: KnowledgeRetrievalMode | None = Field(default=None, description="默认检索模式", examples=[KnowledgeRetrievalMode.HYBRID])
@@ -85,7 +87,17 @@ class KnowledgeBaseOut(BaseModel):
     name: str = Field(description="知识库名称", examples=["架构文档库"])
     description: str = Field(description="领域描述", examples=[""])
     state: str = Field(description="状态", examples=["ready"])
+    allow_auto_match: bool = Field(default=True, description="是否允许对话自动匹配", examples=[True])
     is_enabled: bool = Field(description="是否启用", examples=[True])
     embedding_model_uid: str | None = Field(default=None, description="Embedding 模型 UID", examples=[None])
     default_retrieval_mode: str = Field(description="默认检索模式", examples=["hybrid"])
     document_count: int = Field(description="文档数", examples=[0])
+
+
+class KbRetrieveIn(BaseModel):
+    """知识库在线召回测试入参。"""
+
+    query: str = Field(min_length=1, max_length=1000, description="测试检索问题", examples=["如何配置 Redis 分布式事件总线？"])
+    top_k: int = Field(default=5, ge=1, le=20, description="返回最大切片数", examples=[5])
+    score_threshold: float = Field(default=0.0, ge=0.0, le=1.0, description="最低相关度阈值", examples=[0.0])
+    retrieval_mode: KnowledgeRetrievalMode | None = Field(default=None, description="临时覆盖检索模式", examples=[KnowledgeRetrievalMode.HYBRID])

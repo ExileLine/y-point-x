@@ -41,6 +41,10 @@ class AgUiForwardedPropsIn(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=128, description="提交幂等键", examples=["req_001"])
     trigger_type: RunTriggerType = Field(default=RunTriggerType.USER_MESSAGE, description="触发来源", examples=[RunTriggerType.USER_MESSAGE])
     resumed_from_run_uid: str | None = Field(default=None, max_length=64, description="失败续聊来源 Run UID", examples=[None])
+    extra_skill_uids: list[str] = Field(default_factory=list, description="本轮临时挂载的技能 UID 列表", examples=[[]])
+    extra_mcp_uids: list[str] = Field(default_factory=list, description="本轮临时挂载的 MCP Server UID 列表", examples=[[]])
+    extra_kb_uids: list[str] = Field(default_factory=list, description="本轮临时挂载的知识库 UID 列表", examples=[[]])
+    attachment_uids: list[str] = Field(default_factory=list, description="本轮附带的附件或图片 UID 列表", examples=[[]])
 
 
 class RunAgentInput(BaseModel):

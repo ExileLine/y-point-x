@@ -5,7 +5,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import McpAuthType, McpHealthState, McpTransportType
@@ -45,5 +45,12 @@ class McpServer(CustomBaseModel):
     last_health_check_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="最近一次健康探测时间")
     cached_tools_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list, comment="最近同步的工具目录快照")
     default_requires_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="默认是否需要人工审批")
+    allow_auto_match: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("1"),
+        comment="是否允许对话按用户消息自动匹配挂载",
+    )
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
     owner_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="创建者 ID")

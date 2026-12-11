@@ -3,7 +3,7 @@ import { Bot, LayoutGrid, List, MessageSquare, Pencil, Plus, Trash2 } from "luci
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { ApiError, request, type AgentItem, type ModelConfigItem, type SessionItem } from "../api";
+import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem, type SessionItem } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
 export default function AgentsPage() {
@@ -78,6 +78,8 @@ export default function AgentsPage() {
       message.error(err instanceof ApiError ? err.message : "删除失败");
     }
   };
+
+  const chatModels = useMemo(() => models.filter((m) => !isEmbeddingModel(m)), [models]);
 
   const modelNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -330,7 +332,7 @@ export default function AgentsPage() {
             form={form}
             layout="vertical"
             initialValues={{
-              model_uid: models[0]?.model_uid || "mdl_demo_multi_agent",
+              model_uid: chatModels[0]?.model_uid || "mdl_demo_multi_agent",
               visibility: "workspace",
               tags_json: [],
               system_prompt: "你是一个专业、严谨的 AI 助手。",
@@ -344,7 +346,7 @@ export default function AgentsPage() {
             </Form.Item>
             <Form.Item label="默认模型" name="model_uid" rules={[{ required: true, message: "请选择模型" }]}>
               <Select
-                options={models.map((m) => ({
+                options={chatModels.map((m) => ({
                   value: m.model_uid,
                   label: `${m.display_name} (${m.model_code})`,
                 }))}

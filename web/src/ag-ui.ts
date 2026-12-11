@@ -1,6 +1,6 @@
 import { createParser } from "eventsource-parser";
 
-import { getAuthToken, type ArtifactMeta, type InterruptItem, type PlanTaskItem } from "./api";
+import { getAuthToken, type ArtifactMeta, type InterruptItem, type KbCitationItem, type PlanTaskItem } from "./api";
 
 export interface LiveToolCall {
   toolCallId: string;
@@ -36,6 +36,7 @@ export interface LiveRunState {
   plans: Record<string, { run_uid: string; agent_name: string; tasks: PlanTaskItem[] }>;
   artifacts: ArtifactMeta[];
   interrupts: InterruptItem[];
+  citations: KbCitationItem[];
   errorMessage: string | null;
 }
 
@@ -51,6 +52,7 @@ export function createInitialLiveRunState(): LiveRunState {
     plans: {},
     artifacts: [],
     interrupts: [],
+    citations: [],
     errorMessage: null,
   };
 }
@@ -64,6 +66,7 @@ function applyJsonPatch(
     plans: { ...state.plans },
     artifacts: [...state.artifacts],
     interrupts: [...state.interrupts],
+    citations: [...state.citations],
   };
 
   for (const patch of deltas) {
@@ -76,6 +79,8 @@ function applyJsonPatch(
       next.artifacts = patch.value as ArtifactMeta[];
     } else if (patch.path === "/interrupts" && Array.isArray(patch.value)) {
       next.interrupts = patch.value as InterruptItem[];
+    } else if (patch.path === "/citations" && Array.isArray(patch.value)) {
+      next.citations = patch.value as KbCitationItem[];
     }
   }
   return next;
@@ -109,6 +114,9 @@ export function reduceAgUiEvent(prev: LiveRunState, event: Record<string, unknow
     }
     if (Array.isArray(snap.interrupts)) {
       next.interrupts = snap.interrupts as InterruptItem[];
+    }
+    if (Array.isArray(snap.citations)) {
+      next.citations = snap.citations as KbCitationItem[];
     }
     return next;
   }

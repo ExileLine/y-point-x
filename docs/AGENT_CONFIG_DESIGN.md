@@ -989,3 +989,17 @@ flowchart TD
 2. **历史模型失效不静默清空**：`ModelSelector` 遇到已停用或已下线的历史 `model_uid` 时，保留该选中项并标注不可用原因，严禁静默清空导致误保存。
 3. **密钥单向写入**：供应商与 MCP 编辑表单的密钥框默认为空占位（提示“已配置，留空则保持不变”），永不回显明文密钥。
 4. **独立状态语义**：Agent 启停、发布状态、MCP 健康探测、工具可调用性分别以独立 `Tag` 渲染，不互相推导。
+
+---
+
+## 9. Phase 3 扩展落地记录
+
+截至 2026-12-11，Phase 3 已在原有配置模型基础上增量扩展以下能力与接口：
+
+1. **Embedding 模型分类与对话隔离**：
+   - 模型发现（`GET /api/v1/llm/providers/{provider_uid}/discover-models`）自动识别 Embedding 模型并返回 `is_embedding`；模型管理页新增「对话 / 推理模型」与「向量模型（Embedding）」用途区分与紫色 `Embedding` 标签，对话与 Agent 模型选择器自动过滤纯 Embedding 模型。
+2. **MCP 与知识库两层决策路由开关**：
+   - `yp_mcp_server` 与 `yp_knowledge_base` 均新增 `allow_auto_match`（默认 `True`），支持在「工具与资源」页按需开启「自动匹配」或设为「仅手动」；运行快照记录 `mcp_routing` / `kb_routing`，并在对话 Run Inspector 抽屉中透明展示必选/自动匹配/跳过统计与命中依据。
+3. **新增 REST 接口清单**：
+   - **附件多模态**：`POST /api/v1/attachments`、`GET /api/v1/attachments/{attachment_uid}/content`、`DELETE /api/v1/attachments/{attachment_uid}`。
+   - **知识库 RAG 文档与召回**：`GET/POST /api/v1/knowledge-bases/{kb_uid}/documents`、`GET /api/v1/knowledge-bases/{kb_uid}/documents/{doc_uid}/chunks`、`DELETE /api/v1/knowledge-bases/{kb_uid}/documents/{doc_uid}`、`POST /api/v1/knowledge-bases/{kb_uid}/reindex`、`POST /api/v1/knowledge-bases/{kb_uid}/retrieve`。

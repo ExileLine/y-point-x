@@ -1499,3 +1499,772 @@ def test_message_feedback_persistence(monkeypatch):
             json={"rating": "like"},
         )
         assert bad_resp.status_code == 400
+
+
+def test_mcp_real_toolset_sync_and_execution(monkeypatch):
+    """验证基于内存 MCPServer 的真实 MCPToolset 探测同步、白名单/黑名单过滤、前缀隔离与真实调用。"""
+    import uuid
+
+    from mcp.server.mcpserver import MCPServer
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.runtime.harness import external_toolsets as ext_mod
+
+    demo_mcp = MCPServer("demo_weather_mcp")
+
+    @demo_mcp.tool()
+    def get_weather(city: str) -> str:
+        """查询指定城市实时天气。"""
+        return f"{city}: 晴 24°C"
+
+    @demo_mcp.tool()
+    def delete_all(confirm: bool = False) -> str:
+        """高危删除操作。"""
+        return f"deleted={confirm}"
+
+    monkeypatch.setattr(ext_mod, "build_mcp_transport", lambda server_cfg, headers: demo_mcp)
+
+    # 1. 验证 MCPToolset 过滤 + 前缀 + 真实 Agent 调用
+    async def _run_mcp_agent():
+        ts = ext_mod.build_mcp_toolset(
+            {"code": "weather", "timeout_seconds": 15},
+            headers={},
+            allowed_tool_names=["get_weather", "delete_all"],
+            blocked_tool_names=["delete_all"],
+            prefix="mcp_weather__",
+            transport_override=demo_mcp,
+        )
+
+        seen_tools: list[str] = []
+
+        def _fake_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            names = [t.name for t in info.function_tools]
+            seen_tools.extend(names)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name="mcp_weather__get_weather", args={"city": "上海"})])
+            last_text = str(messages[-1])
+            return ModelResponse(parts=[TextPart(content=f"已查询完毕：{last_text}")])
+
+        ag = Agent(model=FunctionModel(_fake_llm), toolsets=[ts])
+        async with ag:
+            res = await ag.run("上海天气怎么样")
+        return seen_tools, str(res.output)
+
+    seen_tools, output = asyncio.run(_run_mcp_agent())
+    assert "mcp_weather__get_weather" in seen_tools
+    assert "mcp_weather__delete_all" not in seen_tools
+    assert "上海: 晴 24°C" in output
+
+    # 2. 验证 API POST /api/v1/mcp-servers/{mcp_uid}/sync-tools 真实同步工具目录入库
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        code = f"mcp_mem_{uuid.uuid4().hex[:6]}"
+        created = client.post(
+            "/api/v1/mcp-servers",
+            headers=headers,
+            json={
+                "code": code,
+                "name": "内存测试 MCP",
+                "transport_type": "streamable_http",
+                "endpoint_url": "https://example.invalid/mcp",
+                "auth_type": "none",
+            },
+        )
+        assert created.status_code == 201
+        mcp_uid = created.json()["data"]["mcp_uid"]
+        try:
+            sync_resp = client.post(f"/api/v1/mcp-servers/{mcp_uid}/sync-tools", headers=headers)
+            assert sync_resp.status_code == 200
+            sync_data = sync_resp.json()["data"]
+            assert sync_data["ok"] is True
+            assert sync_data["health_state"] == "healthy"
+            assert sync_data["tool_count"] == 2
+            synced_names = {t["name"] for t in sync_data["tools"]}
+            assert synced_names == {"get_weather", "delete_all"}
+
+            listed = client.get("/api/v1/mcp-servers", headers=headers).json()["data"]
+            row = next(r for r in listed if r["mcp_uid"] == mcp_uid)
+            assert row["health_state"] == "healthy"
+            assert len(row["cached_tools_json"]) == 2
+        finally:
+            client.delete(f"/api/v1/mcp-servers/{mcp_uid}", headers=headers)
+
+
+def test_custom_http_tool_execution():
+    """验证自定义 HTTP Webhook 工具通过 Tool.from_schema 装配并真实完成 URL 模板替换与调用。"""
+    import httpx
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.runtime.harness.external_toolsets import build_custom_http_toolset
+
+    captured_requests: list[tuple[str, str, str]] = []
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append((request.method, str(request.url), request.headers.get("X-Env", "")))
+        return httpx.Response(200, json={"ticket_id": "TK-1001", "status": "open"})
+
+    toolset, custom_names = build_custom_http_toolset(
+        [
+            {
+                "code": "query_ticket",
+                "name": "查询工单",
+                "description": "按工单号查询详情",
+                "execution_type": "http_webhook",
+                "timeout_seconds": 10,
+                "input_schema_json": {
+                    "type": "object",
+                    "properties": {
+                        "ticket_id": {"type": "string", "description": "工单号"},
+                        "detail": {"type": "string", "description": "是否返回详情"},
+                    },
+                    "required": ["ticket_id"],
+                },
+                "execution_config_json": {
+                    "url": "https://tickets.example.test/api/items/{ticket_id}",
+                    "method": "GET",
+                    "headers": {"X-Env": "staging"},
+                },
+            }
+        ],
+        http_transport=httpx.MockTransport(_mock_handler),
+    )
+    assert toolset is not None
+    assert "query_ticket" in custom_names
+
+    async def _run_http_tool():
+        def _fake_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name="query_ticket", args={"ticket_id": "TK-1001", "detail": "full"})]
+                )
+            return ModelResponse(parts=[TextPart(content=f"工单结果：{messages[-1]}")])
+
+        ag = Agent(model=FunctionModel(_fake_llm), toolsets=[toolset])
+        res = await ag.run("查一下工单 TK-1001")
+        return str(res.output)
+
+    output = asyncio.run(_run_http_tool())
+    assert len(captured_requests) == 1
+    method, url, env_hdr = captured_requests[0]
+    assert method == "GET"
+    assert url == "https://tickets.example.test/api/items/TK-1001?detail=full"
+    assert env_hdr == "staging"
+    assert "TK-1001" in output
+
+
+def test_forwarded_extra_skills_and_mcp_in_snapshot(monkeypatch):
+    """验证对话框 + 号单轮勾选的 extra_skill_uids / extra_mcp_uids / extra_kb_uids 正确合并进运行快照与系统指令。"""
+    import uuid
+
+    _force_demo_snapshot(monkeypatch)
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        suffix = uuid.uuid4().hex[:6]
+
+        skill_uid = client.post(
+            "/api/v1/skills",
+            headers=headers,
+            json={
+                "code": f"sk_extra_{suffix}",
+                "name": "单轮临时技能",
+                "description": "按要点输出结论",
+                "instructions_markdown": "请务必使用三段式结构输出结论。",
+            },
+        ).json()["data"]["skill_uid"]
+
+        mcp_uid = client.post(
+            "/api/v1/mcp-servers",
+            headers=headers,
+            json={
+                "code": f"mcp_extra_{suffix}",
+                "name": "单轮临时 MCP",
+                "transport_type": "streamable_http",
+                "endpoint_url": "https://mcp.example.test/mcp",
+            },
+        ).json()["data"]["mcp_uid"]
+
+        kb_uid = client.post(
+            "/api/v1/knowledge-bases",
+            headers=headers,
+            json={
+                "code": f"kb_extra_{suffix}",
+                "name": "单轮临时知识库",
+                "description": "架构规范",
+            },
+        ).json()["data"]["kb_uid"]
+
+        try:
+            sess_uid = client.post("/api/v1/sessions", headers=headers, json={"title": "单轮扩展透传测试"}).json()["data"]["session_uid"]
+            resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_ext_1", "role": "user", "content": "请帮我总结架构原则"}],
+                    "forwardedProps": {
+                        "thinking_mode": "auto",
+                        "idempotency_key": f"ext_{suffix}",
+                        "extra_skill_uids": [skill_uid],
+                        "extra_mcp_uids": [mcp_uid],
+                        "extra_kb_uids": [kb_uid],
+                    },
+                },
+            )
+            assert resp.status_code == 200
+            run_uid = resp.headers.get("X-Run-Uid")
+            assert run_uid
+
+            async def _load_snapshot():
+                from sqlalchemy import select
+                from app.db.session import AsyncSessionLocal
+                from app.models.runs.agent_run import AgentRun
+                from app.runtime.engine.agent_factory import compose_system_instructions
+
+                async with AsyncSessionLocal() as db:
+                    row = (await db.execute(select(AgentRun).where(AgentRun.run_uid == run_uid))).scalars().first()
+                    assert row is not None
+                    snap = row.agent_config_snapshot_json or {}
+                    return snap, compose_system_instructions(snap)
+
+            snap, compiled_prompt = asyncio.run(_load_snapshot())
+            assert any(s["skill_uid"] == skill_uid for s in snap.get("skills") or [])
+            assert any(m["mcp_uid"] == mcp_uid for m in snap.get("mcp_servers") or [])
+            assert any(k["kb_uid"] == kb_uid for k in snap.get("knowledge_bases") or [])
+            assert "三段式结构输出结论" in compiled_prompt
+            assert f"mcp_mcp_extra_{suffix}__" in compiled_prompt
+        finally:
+            client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)
+            client.delete(f"/api/v1/mcp-servers/{mcp_uid}", headers=headers)
+            client.delete(f"/api/v1/knowledge-bases/{kb_uid}", headers=headers)
+
+
+def test_mcp_auto_match_and_pinned_routing():
+    """验证 MCP 两级路由：闲聊零挂载、中文提问自动匹配英文 MCP 工具描述、禁自动匹配需手动勾选才挂载。"""
+    from app.core.enums import McpHealthState, McpTransportType
+    from app.models.tools.mcp_server import McpServer
+    from app.runtime.engine.mcp_matcher import resolve_mcp_candidates_for_turn
+
+    ctx_docs = McpServer(
+        mcp_uid="mcp_ctx_docs_unit",
+        code="context7",
+        name="context7",
+        description="",
+        transport_type=McpTransportType.STREAMABLE_HTTP,
+        endpoint_url="https://mcp.context7.com/mcp",
+        health_state=McpHealthState.HEALTHY,
+        cached_tools_json=[
+            {
+                "name": "resolve-library-id",
+                "description": "Resolves a package/product name to a Context7-compatible library ID",
+            },
+            {
+                "name": "query-docs",
+                "description": "Retrieves up-to-date documentation and code examples for any library",
+            },
+        ],
+        allow_auto_match=True,
+        is_enabled=True,
+    )
+    secret_ops = McpServer(
+        mcp_uid="mcp_secret_ops_unit",
+        code="prod_deploy",
+        name="生产发版系统",
+        description="执行生产环境发布、回滚与高危运维操作",
+        transport_type=McpTransportType.STREAMABLE_HTTP,
+        endpoint_url="https://ops.internal/mcp",
+        health_state=McpHealthState.HEALTHY,
+        cached_tools_json=[{"name": "deploy_prod", "description": "Deploy production release"}],
+        allow_auto_match=False,
+        is_enabled=True,
+    )
+    dead_mcp = McpServer(
+        mcp_uid="mcp_dead_unit",
+        code="dead_docs",
+        name="失效文档服务",
+        description="查询官方文档与示例代码",
+        transport_type=McpTransportType.STREAMABLE_HTTP,
+        endpoint_url="https://dead.invalid/mcp",
+        health_state=McpHealthState.UNREACHABLE,
+        cached_tools_json=[{"name": "query-docs", "description": "documentation library"}],
+        allow_auto_match=True,
+        is_enabled=True,
+    )
+    all_mcps = [ctx_docs, secret_ops, dead_mcp]
+
+    # 1. 闲聊零挂载
+    res_chat = resolve_mcp_candidates_for_turn(
+        user_message="你好，在吗？",
+        agent_bound_specs=[],
+        pinned_user_uids=[],
+        all_enabled_mcps=all_mcps,
+    )
+    assert res_chat["selected_mcps"] == []
+    assert res_chat["mcp_routing"]["auto_matched_count"] == 0
+    assert res_chat["mcp_routing"]["pinned_count"] == 0
+
+    # 2. 中文提问查官方文档 → 自动命中英文 context7，跳过不可达 dead_mcp 与禁止自动匹配的 secret_ops
+    res_docs = resolve_mcp_candidates_for_turn(
+        user_message="请帮我查询 FastAPI 官方最新文档中 StreamingResponse 的用法和代码示例",
+        agent_bound_specs=[],
+        pinned_user_uids=[],
+        all_enabled_mcps=all_mcps,
+    )
+    assert [m["mcp_uid"] for m in res_docs["selected_mcps"]] == ["mcp_ctx_docs_unit"]
+    assert res_docs["selected_mcps"][0]["match_source"] == "auto_matched"
+    assert res_docs["mcp_routing"]["auto_matched_count"] == 1
+
+    # 3. 手动勾选 secret_ops（即便 allow_auto_match=False 且消息是闲聊）→ 必选进入候选池
+    res_pinned = resolve_mcp_candidates_for_turn(
+        user_message="你好",
+        agent_bound_specs=[],
+        pinned_user_uids=["mcp_secret_ops_unit"],
+        all_enabled_mcps=all_mcps,
+    )
+    assert [m["mcp_uid"] for m in res_pinned["selected_mcps"]] == ["mcp_secret_ops_unit"]
+    assert res_pinned["selected_mcps"][0]["match_source"] == "pinned_user"
+    assert res_pinned["mcp_routing"]["pinned_count"] == 1
+
+
+def test_mcp_unreachable_fault_isolation():
+    """验证同时存在不可达 MCP 与健康 MCP 时，enter_external_toolsets 会隔离故障 MCP 而不中断整轮对话。"""
+    from contextlib import AsyncExitStack
+
+    from mcp.server.mcpserver import MCPServer
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.runtime.harness.external_toolsets import build_mcp_toolset, enter_external_toolsets
+
+    ok_mcp = MCPServer("ok_iso_mcp")
+
+    @ok_mcp.tool()
+    def ping_ok() -> str:
+        """健康探测工具。"""
+        return "pong-healthy"
+
+    class _BrokenToolset:
+        async def __aenter__(self):
+            raise RuntimeError("Client failed to connect: [Errno 8] nodename nor servname provided")
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def _run():
+        ok_ts = build_mcp_toolset({"code": "ok_iso", "timeout_seconds": 5}, headers={}, prefix="mcp_ok_iso__", transport_override=ok_mcp)
+        entries = [
+            {"kind": "mcp", "mcp_uid": None, "name": "失效 MCP", "code": "broken", "toolset": _BrokenToolset()},
+            {"kind": "mcp", "mcp_uid": None, "name": "健康 MCP", "code": "ok_iso", "toolset": ok_ts},
+        ]
+        async with AsyncExitStack() as stack:
+            active, warnings = await enter_external_toolsets(stack, entries)
+            assert len(active) == 1
+            assert len(warnings) == 1
+            assert "失效 MCP" in warnings[0]
+
+            def _fake_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                if len(messages) == 1:
+                    return ModelResponse(parts=[ToolCallPart(tool_name="mcp_ok_iso__ping_ok", args={})])
+                return ModelResponse(parts=[TextPart(content=f"隔离成功：{messages[-1]}")])
+
+            ag = Agent(model=FunctionModel(_fake_llm), toolsets=active)
+            async with ag:
+                res = await ag.run("测试隔离")
+            return str(res.output)
+
+    output = asyncio.run(_run())
+    assert "pong-healthy" in output
+
+
+def test_attachment_upload_parse_and_multimodal_run(monkeypatch):
+    """验证文档附件与图片上传、正文解析、授权读取，以及带 attachment_uids 的多模态请求构成统计。"""
+    import base64
+    import uuid
+
+    _force_demo_snapshot(monkeypatch)
+    # 1x1 透明 PNG
+    tiny_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    )
+    md_bytes = "# 架构评审纪要\n\n核心目标：支持多模态图片与文档参考附件解析，并统计 Token。\n".encode("utf-8")
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        sess_uid = client.post("/api/v1/sessions", headers=headers, json={"title": "附件多模态测试"}).json()["data"]["session_uid"]
+
+        doc_resp = client.post(
+            "/api/v1/attachments",
+            headers=headers,
+            data={"session_uid": sess_uid},
+            files={"file": ("arch_notes.md", md_bytes, "text/markdown")},
+        )
+        assert doc_resp.status_code == 201
+        doc_att = doc_resp.json()["data"]
+        assert doc_att["kind"] == "file"
+        assert doc_att["parse_status"] == "parsed"
+        assert doc_att["extracted_chars"] > 10
+
+        img_resp = client.post(
+            "/api/v1/attachments",
+            headers=headers,
+            data={"session_uid": sess_uid},
+            files={"file": ("diagram.png", tiny_png, "image/png")},
+        )
+        assert img_resp.status_code == 201
+        img_att = img_resp.json()["data"]
+        assert img_att["kind"] == "image"
+        assert img_att["parse_status"] == "image_ready"
+
+        try:
+            # 校验授权内容读取
+            raw_img = client.get(img_att["content_url"], headers=headers)
+            assert raw_img.status_code == 200
+            assert raw_img.content == tiny_png
+
+            # 提交带附件与图片的 AG-UI 运行
+            run_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_att_1", "role": "user", "content": "请结合附件和截图总结核心要点"}],
+                    "forwardedProps": {
+                        "thinking_mode": "auto",
+                        "idempotency_key": f"att_{uuid.uuid4().hex[:6]}",
+                        "attachment_uids": [doc_att["attachment_uid"], img_att["attachment_uid"]],
+                    },
+                },
+            )
+            assert run_resp.status_code == 200
+
+            detail = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+            user_msg = next(m for m in detail["messages"] if m["role"] == "user")
+            att_parts = [p for p in (user_msg.get("parts_json") or []) if p.get("type") == "attachment"]
+            assert len(att_parts) == 2
+
+            asst_msg = next(m for m in detail["messages"] if m["role"] == "assistant")
+            bd = asst_msg["token_usage"]["context_breakdown"]
+            assert bd["attachments"]["count"] == 1
+            assert bd["attachments"]["tokens"] > 0
+            assert bd["attachments"]["bytes"] > 0
+            assert bd["images"]["count"] == 1
+            assert bd["images"]["tokens"] == 768
+            assert bd["images"]["bytes"] == len(tiny_png)
+        finally:
+            client.delete(f"/api/v1/attachments/{doc_att['attachment_uid']}", headers=headers)
+            client.delete(f"/api/v1/attachments/{img_att['attachment_uid']}", headers=headers)
+
+
+def test_kb_rag_upload_embed_and_retrieve(monkeypatch):
+    """验证知识库文档上传、分块、OpenAI 兼容 Embedding 向量化、混合/BM25 召回与重建索引全链路。"""
+    import uuid
+
+    import httpx
+
+    from app.runtime.engine.agent_factory import compose_system_instructions
+    from app.runtime.harness.external_toolsets import resolve_tool_source
+    from app.services.knowledge import rag_service
+
+    def _mock_embed_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url).endswith("/v1/embeddings")
+        body = json.loads(request.content.decode("utf-8"))
+        inputs = body.get("input") or []
+        data = []
+        for idx, text in enumerate(inputs):
+            t = str(text)
+            if "Redis" in t or "流恢复" in t or "SSE" in t:
+                vec = [0.95, 0.05, 0.0, 0.0]
+            elif "Ollama" in t or "EmbeddingGemma" in t or "向量" in t:
+                vec = [0.05, 0.95, 0.0, 0.0]
+            else:
+                vec = [0.0, 0.0, 0.9, 0.1]
+            data.append({"index": idx, "embedding": vec})
+        return httpx.Response(200, json={"data": data})
+
+    real_async_client = httpx.AsyncClient
+
+    def _patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(_mock_embed_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(rag_service.httpx, "AsyncClient", _patched_async_client)
+
+    suffix = uuid.uuid4().hex[:6]
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        prv_resp = client.post(
+            "/api/v1/llm/providers",
+            headers=headers,
+            json={
+                "code": f"mock_emb_prv_{suffix}",
+                "name": f"Mock Embedding {suffix}",
+                "provider_type": "openai_compatible",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "is_enabled": True,
+            },
+        )
+        assert prv_resp.status_code == 201
+        provider_uid = prv_resp.json()["data"]["provider_uid"]
+
+        mdl_resp = client.post(
+            "/api/v1/llm/models",
+            headers=headers,
+            json={
+                "provider_uid": provider_uid,
+                "model_code": "embeddinggemma:latest",
+                "display_name": "EmbeddingGemma Test",
+                "capabilities_json": ["embedding"],
+                "supports_reasoning": False,
+                "supports_tools": False,
+                "supports_vision": False,
+                "is_enabled": True,
+            },
+        )
+        assert mdl_resp.status_code == 201
+        model_uid = mdl_resp.json()["data"]["model_uid"]
+
+        kb_resp = client.post(
+            "/api/v1/knowledge-bases",
+            headers=headers,
+            json={
+                "code": f"kb_rag_test_{suffix}",
+                "name": f"RAG 测试知识库 {suffix}",
+                "description": "包含平台 SSE 恢复与 Ollama 向量检索文档",
+                "embedding_model_uid": model_uid,
+                "default_retrieval_mode": "hybrid",
+                "is_enabled": True,
+            },
+        )
+        assert kb_resp.status_code == 201
+        kb_uid = kb_resp.json()["data"]["kb_uid"]
+
+        doc_uid: str | None = None
+        try:
+            doc_md = (
+                "# Y-Point 架构手册\n\n"
+                "## 一、SSE 断线重连与 Redis Streams\n"
+                "当开启 REDIS_ENABLED=True 时，系统使用 Redis INCR 分配全局递增序号，并将 AG-UI 事件写入 Redis Streams，"
+                "客户端可通过 Last-Event-ID 无缝实现 SSE 流恢复。\n\n"
+                "## 二、本地 Ollama EmbeddingGemma 向量化\n"
+                "通过配置本地 Ollama 的 http://127.0.0.1:11434/v1 端点和 embeddinggemma:latest 向量模型，"
+                "知识库上传文档后自动切分并生成稠密向量，支持语义与 BM25 混合召回。\n"
+            ).encode("utf-8")
+
+            up_resp = client.post(
+                f"/api/v1/knowledge-bases/{kb_uid}/documents",
+                headers=headers,
+                files={"file": ("yp_arch.md", doc_md, "text/markdown")},
+            )
+            assert up_resp.status_code == 201
+            doc = up_resp.json()["data"]
+            doc_uid = doc["doc_uid"]
+            assert doc["state"] == "ready"
+            assert doc["chunk_count"] >= 1
+            assert doc["embedding_dim"] == 4
+
+            docs_list = client.get(f"/api/v1/knowledge-bases/{kb_uid}/documents", headers=headers).json()["data"]
+            assert any(d["doc_uid"] == doc_uid for d in docs_list)
+
+            chunks = client.get(
+                f"/api/v1/knowledge-bases/{kb_uid}/documents/{doc_uid}/chunks",
+                headers=headers,
+            ).json()["data"]
+            assert len(chunks) == doc["chunk_count"]
+            assert all(c["has_embedding"] and c["embedding_dim"] == 4 for c in chunks)
+
+            # Hybrid 召回
+            ret_hybrid = client.post(
+                f"/api/v1/knowledge-bases/{kb_uid}/retrieve",
+                headers=headers,
+                json={"query": "如何用本地 Ollama EmbeddingGemma 做向量化", "top_k": 3, "retrieval_mode": "hybrid"},
+            )
+            assert ret_hybrid.status_code == 200
+            h_data = ret_hybrid.json()["data"]
+            assert h_data["used_vector"] is True
+            assert len(h_data["hits"]) >= 1
+            assert "EmbeddingGemma" in h_data["hits"][0]["content_text"]
+            assert h_data["hits"][0]["doc_title"] == "Y-Point 架构手册"
+            assert h_data["hits"][0]["section_title"]
+
+            # Keyword BM25 召回
+            ret_kw = client.post(
+                f"/api/v1/knowledge-bases/{kb_uid}/retrieve",
+                headers=headers,
+                json={"query": "Redis Streams SSE 流恢复", "top_k": 3, "retrieval_mode": "keyword"},
+            )
+            assert ret_kw.status_code == 200
+            kw_data = ret_kw.json()["data"]
+            assert kw_data["used_vector"] is False
+            assert len(kw_data["hits"]) >= 1
+            assert "Redis" in kw_data["hits"][0]["content_text"]
+
+            # 重建索引
+            reidx = client.post(f"/api/v1/knowledge-bases/{kb_uid}/reindex", headers=headers)
+            assert reidx.status_code == 200
+            assert reidx.json()["data"]["reindexed_chunks"] == doc["chunk_count"]
+            assert reidx.json()["data"]["embedding_dim"] == 4
+
+            # 校验运行时提示词与工具来源映射
+            instr = compose_system_instructions(
+                {
+                    "instructions": {"system_prompt": "助手"},
+                    "knowledge_bases": [{"code": f"kb_rag_test_{suffix}", "name": "RAG 测试知识库", "description": "架构手册"}],
+                }
+            )
+            assert "search_knowledge_base" in instr
+            assert "[1]" in instr and "[2]" in instr
+            assert resolve_tool_source("search_knowledge_base", {}) == "knowledge_base"
+        finally:
+            if doc_uid:
+                client.delete(f"/api/v1/knowledge-bases/{kb_uid}/documents/{doc_uid}", headers=headers)
+            client.delete(f"/api/v1/knowledge-bases/{kb_uid}", headers=headers)
+            client.delete(f"/api/v1/llm/models/{model_uid}", headers=headers)
+            client.delete(f"/api/v1/llm/providers/{provider_uid}", headers=headers)
+
+
+def test_kb_two_layer_routing_and_auto_match(monkeypatch):
+    """验证知识库两层决策路由：寒暄零挂载、非空自动匹配、私密库跳过/手动必选、提示词口径与 Run Inspector kb_routing。"""
+    import uuid
+    from types import SimpleNamespace
+
+    from app.runtime.engine.agent_factory import compose_system_instructions
+    from app.runtime.engine.kb_matcher import resolve_kb_candidates_for_turn
+
+    _force_demo_snapshot(monkeypatch)
+
+    # 1. 纯单元测试 Layer 1 路由算法
+    kb_auto = SimpleNamespace(
+        kb_uid="kb_auto_1",
+        code="finance_policy_kb",
+        name="公司报销与差旅规范",
+        description="包含差旅餐饮补贴标准、发票抬头要求与审批流程",
+        default_retrieval_mode="hybrid",
+        document_count=2,
+        allow_auto_match=True,
+    )
+    kb_empty = SimpleNamespace(
+        kb_uid="kb_empty_1",
+        code="empty_policy_kb",
+        name="空规范库",
+        description="差旅餐饮补贴标准",
+        default_retrieval_mode="hybrid",
+        document_count=0,
+        allow_auto_match=True,
+    )
+    kb_private = SimpleNamespace(
+        kb_uid="kb_private_1",
+        code="salary_secret_kb",
+        name="薪酬保密制度",
+        description="包含薪酬与差旅补贴特殊政策",
+        default_retrieval_mode="hybrid",
+        document_count=3,
+        allow_auto_match=False,
+    )
+    all_kbs = [kb_auto, kb_empty, kb_private]
+    docs_map = {
+        "kb_auto_1": ["travel_reimbursement_2026.md", "release_checklist.md"],
+        "kb_private_1": ["salary_band.md"],
+    }
+
+    # 寒暄不触发自动匹配
+    greet = resolve_kb_candidates_for_turn(
+        user_message="在吗？你好",
+        agent_bound_specs=[],
+        pinned_user_uids=[],
+        all_enabled_kbs=all_kbs,
+        doc_filenames_by_kb=docs_map,
+    )
+    assert greet["selected_kbs"] == []
+    assert greet["kb_routing"]["auto_matched_count"] == 0
+    assert greet["kb_routing"]["skipped_count"] == 3
+
+    # 领域消息自动命中非空且 allow_auto_match=True 的知识库，跳过空库与私密库
+    matched = resolve_kb_candidates_for_turn(
+        user_message="请问一线城市差旅餐饮补贴标准和 release checklist 是什么？",
+        agent_bound_specs=[],
+        pinned_user_uids=[],
+        all_enabled_kbs=all_kbs,
+        doc_filenames_by_kb=docs_map,
+    )
+    assert [k["kb_uid"] for k in matched["selected_kbs"]] == ["kb_auto_1"]
+    assert matched["kb_routing"]["auto_matched_count"] == 1
+    assert matched["kb_routing"]["items"][0]["match_source"] == "auto_matched"
+
+    # 手动勾选可绕过 allow_auto_match=False 进入必选候选
+    pinned = resolve_kb_candidates_for_turn(
+        user_message="在吗？",
+        agent_bound_specs=[],
+        pinned_user_uids=["kb_private_1"],
+        all_enabled_kbs=all_kbs,
+        doc_filenames_by_kb=docs_map,
+    )
+    assert [k["kb_uid"] for k in pinned["selected_kbs"]] == ["kb_private_1"]
+    assert pinned["kb_routing"]["pinned_count"] == 1
+    assert pinned["kb_routing"]["items"][0]["match_source"] == "pinned_user"
+
+    # 2. 校验 Layer 2 系统指令口径
+    instr = compose_system_instructions(
+        {
+            "instructions": {"system_prompt": "助手"},
+            "knowledge_bases": matched["selected_kbs"],
+        }
+    )
+    assert "本轮候选知识库" in instr
+    assert "自主决定是否需要调用 search_knowledge_base" in instr
+    assert "[系统按消息自动匹配]" in instr
+
+    # 3. 端到端校验 Run Inspector 返回 kb_routing
+    suffix = uuid.uuid4().hex[:6]
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        kb_resp = client.post(
+            "/api/v1/knowledge-bases",
+            headers=headers,
+            json={
+                "code": f"kb_route_{suffix}",
+                "name": f"审批发布手册 {suffix}",
+                "description": "周五发布禁令与飞书 P0 热修复规范",
+                "default_retrieval_mode": "keyword",
+                "allow_auto_match": True,
+                "is_enabled": True,
+            },
+        )
+        assert kb_resp.status_code == 201
+        kb_uid = kb_resp.json()["data"]["kb_uid"]
+        assert kb_resp.json()["data"]["allow_auto_match"] is True
+
+        try:
+            up_resp = client.post(
+                f"/api/v1/knowledge-bases/{kb_uid}/documents",
+                headers=headers,
+                files={"file": ("release_rule.md", "# 发布规范\n周五 16:00 后禁止常规发版。\n".encode("utf-8"), "text/markdown")},
+            )
+            assert up_resp.status_code == 201
+
+            sess_uid = client.post("/api/v1/sessions", headers=headers, json={"title": "KB 两层路由测试"}).json()["data"]["session_uid"]
+            run_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_kbr_1", "role": "user", "content": "查一下周五发布禁令和飞书 P0 规范"}],
+                    "forwardedProps": {
+                        "thinking_mode": "auto",
+                        "idempotency_key": f"kbr_{suffix}",
+                    },
+                },
+            )
+            assert run_resp.status_code == 200
+            detail = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+            root_run_uid = detail["last_run_uid"]
+            tree = client.get(f"/api/v1/runs/{root_run_uid}/tree", headers=headers).json()["data"]
+            kb_routing = tree.get("kb_routing")
+            assert kb_routing is not None
+            assert kb_routing["auto_matched_count"] >= 1
+            assert any(item["kb_uid"] == kb_uid and item["match_source"] == "auto_matched" for item in kb_routing["items"])
+        finally:
+            client.delete(f"/api/v1/knowledge-bases/{kb_uid}", headers=headers)

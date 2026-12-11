@@ -131,6 +131,7 @@ class DiscoveredModelOut(BaseModel):
     supports_reasoning: bool = Field(default=False, description="推测是否支持思考流", examples=[True])
     supports_tools: bool = Field(default=True, description="推测是否支持工具调用", examples=[True])
     supports_vision: bool = Field(default=False, description="推测是否支持图像理解", examples=[False])
+    is_embedding: bool = Field(default=False, description="推测是否为向量 Embedding 模型", examples=[False])
     already_added: bool = Field(default=False, description="是否已添加到当前供应商的模型目录", examples=[False])
 
 

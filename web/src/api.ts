@@ -104,6 +104,32 @@ export async function downloadArtifactText(artifactUid: string): Promise<string>
   return resp.text();
 }
 
+export interface UploadedAttachment {
+  attachment_uid: string;
+  session_uid: string | null;
+  message_uid: string | null;
+  kind: "image" | "file" | string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  extracted_chars: number;
+  parse_status: string;
+  content_url: string;
+  create_time: string | null;
+}
+
+export async function uploadAttachment(file: File, sessionUid?: string | null): Promise<UploadedAttachment> {
+  const form = new FormData();
+  form.append("file", file);
+  if (sessionUid) {
+    form.append("session_uid", sessionUid);
+  }
+  return request<UploadedAttachment>("/api/v1/attachments", {
+    method: "POST",
+    body: form,
+  });
+}
+
 export interface UserProfile {
   id: number;
   username: string;
@@ -149,7 +175,13 @@ export interface DiscoveredModelItem {
   supports_reasoning: boolean;
   supports_tools: boolean;
   supports_vision: boolean;
+  is_embedding?: boolean;
   already_added: boolean;
+}
+
+export function isEmbeddingModel(m: ModelConfigItem): boolean {
+  const caps = m.capabilities_json || [];
+  return caps.includes("embedding") && !caps.includes("chat");
 }
 
 export interface ProviderModelDiscoveryResult {
@@ -340,6 +372,36 @@ export interface MessageFeedback {
   updated_at?: string | null;
 }
 
+export interface KbCitationItem {
+  citation_index: number;
+  kb_uid: string;
+  kb_code: string;
+  kb_name: string;
+  doc_uid: string;
+  filename: string;
+  doc_title: string;
+  section_title: string;
+  chunk_uid: string;
+  chunk_index: number;
+  score: number;
+  semantic_score?: number;
+  keyword_score?: number;
+  content_text: string;
+}
+
+export interface MessagePartItem {
+  type: string;
+  content?: string;
+  attachment_uid?: string;
+  kind?: "image" | "file" | string;
+  filename?: string;
+  mime_type?: string;
+  size_bytes?: number;
+  parse_status?: string;
+  content_url?: string;
+  items?: KbCitationItem[];
+}
+
 export interface SessionMessageItem {
   message_uid: string;
   run_uid: string | null;
@@ -349,6 +411,7 @@ export interface SessionMessageItem {
   state: string;
   content_text: string | null;
   reasoning_text: string | null;
+  parts_json?: MessagePartItem[];
   repair_action: string | null;
   token_usage?: TurnUsageMetrics | null;
   feedback?: MessageFeedback | null;
@@ -361,6 +424,7 @@ export interface SessionDetail extends SessionItem {
   artifacts: ArtifactMeta[];
   pending_interrupts: InterruptItem[];
   plans: Record<string, { run_uid: string; agent_name: string; tasks: PlanTaskItem[] }>;
+  tool_invocations?: Record<string, RunToolInvocationItem[]>;
 }
 
 export interface RunSummaryItem {
@@ -397,11 +461,105 @@ export interface RunToolInvocationItem {
   error_message: string | null;
 }
 
+export interface McpRoutingItem {
+  mcp_uid: string;
+  code: string;
+  name: string;
+  match_source: "pinned_user" | "agent_bound" | "auto_matched" | string;
+  match_score: number;
+  match_reasons: string[];
+}
+
+export interface McpRoutingInfo {
+  strategy: string;
+  total_enabled: number;
+  pinned_count: number;
+  auto_matched_count: number;
+  skipped_count: number;
+  items: McpRoutingItem[];
+}
+
+export interface KbRoutingItem {
+  kb_uid: string;
+  code: string;
+  name: string;
+  match_source: "pinned_user" | "agent_bound" | "auto_matched" | string;
+  match_score: number;
+  match_reasons: string[];
+}
+
+export interface KbRoutingInfo {
+  strategy: string;
+  total_enabled: number;
+  pinned_count: number;
+  auto_matched_count: number;
+  skipped_count: number;
+  items: KbRoutingItem[];
+}
+
 export interface RunTreeDetail {
   root_run_uid: string;
   session_uid: string;
+  mcp_routing?: McpRoutingInfo | null;
+  kb_routing?: KbRoutingInfo | null;
   runs: RunSummaryItem[];
   plan_tasks: PlanTaskItem[];
   tool_invocations: RunToolInvocationItem[];
   artifacts: ArtifactMeta[];
+}
+
+export interface KbDocumentItem {
+  doc_uid: string;
+  kb_uid: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  char_count: number;
+  chunk_count: number;
+  embedding_dim: number;
+  state: string;
+  error_message: string | null;
+  create_time: string | null;
+}
+
+export interface KbChunkItem {
+  chunk_uid: string;
+  doc_uid: string;
+  kb_uid: string;
+  chunk_index: number;
+  content_text: string;
+  token_estimate: number;
+  has_embedding: boolean;
+  embedding_dim: number;
+}
+
+export interface KbRetrieveHit {
+  chunk_uid: string;
+  doc_uid: string;
+  kb_uid: string;
+  kb_name: string;
+  kb_code: string;
+  filename: string;
+  chunk_index: number;
+  content_text: string;
+  score: number;
+  semantic_score: number;
+  keyword_score: number;
+}
+
+export interface KbRetrieveResult {
+  query: string;
+  retrieval_mode: string;
+  used_vector: boolean;
+  warning: string | null;
+  hits: KbRetrieveHit[];
+}
+
+export async function uploadKbDocument(kbUid: string, file: File): Promise<KbDocumentItem> {
+  const form = new FormData();
+  form.append("file", file);
+  return request<KbDocumentItem>(`/api/v1/knowledge-bases/${kbUid}/documents`, {
+    method: "POST",
+    body: form,
+  });
 }

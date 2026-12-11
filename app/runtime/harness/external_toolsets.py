@@ -1,0 +1,464 @@
+# @Time    : 2026-12-11 16:20:00
+# @Author  : yangyuexiong
+# @File    : external_toolsets.py
+
+from contextlib import AsyncExitStack
+import json
+import re
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import httpx
+from loguru import logger
+from sqlalchemy import select, update
+
+from app.core.enums import McpAuthType, McpHealthState, McpTransportType, ToolExecutionType, ToolSourceType
+from app.core.security import decrypt_secret
+from app.db.session import AsyncSessionLocal
+from app.models.base import shanghai_now
+from app.models.tools.mcp_server import McpServer
+
+_DANGEROUS_STDIO_COMMANDS = {"sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell", "pwsh"}
+_URL_TEMPLATE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+_MAX_HTTP_TOOL_RESULT_CHARS = 8000
+
+
+def build_mcp_headers(auth_type: str, raw_secret: str) -> dict[str, str]:
+    """根据 MCP 鉴权类型与解密后的凭据原文构造请求头。"""
+    secret = (raw_secret or "").strip()
+    if not secret or auth_type == McpAuthType.NONE:
+        return {}
+
+    if auth_type == McpAuthType.BEARER_TOKEN:
+        token = secret.removeprefix("Bearer ").strip()
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
+    if auth_type == McpAuthType.API_KEY_HEADER:
+        if secret.startswith("{"):
+            try:
+                parsed = json.loads(secret)
+                if isinstance(parsed, dict):
+                    if "header" in parsed and "value" in parsed:
+                        return {str(parsed["header"]): str(parsed["value"])}
+                    return {str(k): str(v) for k, v in parsed.items() if k and v is not None}
+            except json.JSONDecodeError:
+                pass
+        if ":" in secret:
+            h_name, h_val = secret.split(":", 1)
+            if h_name.strip() and h_val.strip():
+                return {h_name.strip(): h_val.strip()}
+        return {"X-API-Key": secret}
+
+    if auth_type == McpAuthType.CUSTOM_HEADERS:
+        try:
+            parsed = json.loads(secret)
+            if isinstance(parsed, dict):
+                return {str(k): str(v) for k, v in parsed.items() if k and v is not None}
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def build_mcp_transport(server_cfg: dict[str, Any], headers: dict[str, str]) -> Any:
+    """按传输协议类型构造 PydanticAI v2 MCP Transport。"""
+    from pydantic_ai.mcp import SSETransport, StdioTransport, StreamableHttpTransport
+
+    transport_type = str(server_cfg.get("transport_type") or McpTransportType.STREAMABLE_HTTP)
+    timeout = float(max(int(server_cfg.get("timeout_seconds") or 30), 5))
+
+    if transport_type == McpTransportType.STDIO:
+        cmd_cfg = server_cfg.get("command_json") or {}
+        if not isinstance(cmd_cfg, dict):
+            raise ValueError("stdio 模式下 command_json 必须为对象")
+        command = str(cmd_cfg.get("command") or "").strip()
+        if not command:
+            raise ValueError("stdio 模式缺少启动命令 command")
+        base_cmd = command.rsplit("/", 1)[-1].lower()
+        if base_cmd in _DANGEROUS_STDIO_COMMANDS:
+            raise ValueError(f"出于安全策略禁止直接以 shell ({base_cmd}) 启动 stdio MCP，请直接填写目标可执行程序")
+        raw_args = cmd_cfg.get("args") or []
+        args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+        raw_env = cmd_cfg.get("env")
+        env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else None
+        cwd = str(cmd_cfg["cwd"]).strip() if cmd_cfg.get("cwd") else None
+        return StdioTransport(command=command, args=args, env=env, cwd=cwd)
+
+    endpoint_url = str(server_cfg.get("endpoint_url") or "").strip()
+    if not endpoint_url:
+        raise ValueError("未配置 MCP 端点 URL")
+    parsed_url = urlparse(endpoint_url)
+    if parsed_url.scheme not in {"http", "https"}:
+        raise ValueError(f"不支持的 MCP 端点协议: {parsed_url.scheme or '空'}")
+
+    if transport_type == McpTransportType.SSE:
+        return SSETransport(
+            url=endpoint_url,
+            headers=headers or None,
+            sse_read_timeout=timeout,
+        )
+
+    return StreamableHttpTransport(
+        url=endpoint_url,
+        headers=headers or None,
+    )
+
+
+def build_mcp_toolset(
+    server_cfg: dict[str, Any],
+    *,
+    headers: dict[str, str],
+    allowed_tool_names: list[str] | None = None,
+    blocked_tool_names: list[str] | None = None,
+    prefix: str | None = None,
+    transport_override: Any = None,
+) -> Any:
+    """构造可挂载到 PydanticAI Agent 的 MCPToolset（支持白名单/黑名单过滤与名称前缀隔离）。"""
+    from pydantic_ai.mcp import FastMCPClient, MCPToolset
+
+    timeout = float(max(int(server_cfg.get("timeout_seconds") or 30), 5))
+    code = str(server_cfg.get("code") or server_cfg.get("mcp_uid") or "mcp")
+    transport = transport_override if transport_override is not None else build_mcp_transport(server_cfg, headers)
+    client = FastMCPClient(transport, timeout=timeout, init_timeout=min(timeout, 15.0))
+    toolset: Any = MCPToolset(
+        client,
+        id=f"mcp_{code}",
+    )
+
+    allowed_set = {str(n).strip() for n in (allowed_tool_names or []) if str(n).strip()} if allowed_tool_names else None
+    blocked_set = {str(n).strip() for n in (blocked_tool_names or []) if str(n).strip()}
+    if allowed_set is not None or blocked_set:
+
+        def _filter_tool(_ctx: Any, tool_def: Any) -> bool:
+            name = getattr(tool_def, "name", "")
+            if allowed_set is not None and name not in allowed_set:
+                return False
+            if name in blocked_set:
+                return False
+            return True
+
+        toolset = toolset.filtered(_filter_tool)
+
+    if prefix:
+        normalized_prefix = prefix[:-1] if prefix.endswith("_") else prefix
+        toolset = toolset.prefixed(normalized_prefix)
+
+    return toolset
+
+
+async def probe_and_sync_mcp_server(server_row: McpServer) -> dict[str, Any]:
+    """通过真实 MCP 协议探测连通性并拉取远端可用工具列表。"""
+    server_cfg = {
+        "mcp_uid": server_row.mcp_uid,
+        "code": server_row.code,
+        "transport_type": server_row.transport_type,
+        "endpoint_url": server_row.endpoint_url,
+        "command_json": server_row.command_json,
+        "timeout_seconds": server_row.timeout_seconds,
+    }
+    raw_secret = decrypt_secret(server_row.auth_config_encrypted)
+    headers = build_mcp_headers(server_row.auth_type, raw_secret)
+
+    try:
+        toolset = build_mcp_toolset(server_cfg, headers=headers)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "health_state": McpHealthState.UNREACHABLE,
+            "message": str(exc),
+            "tools": [],
+        }
+
+    try:
+        async with toolset:
+            mcp_tools = await toolset.list_tools()
+        serialized_tools = [
+            {
+                "name": t.name,
+                "description": t.description or "",
+                "input_schema": getattr(t, "input_schema", None) or {},
+            }
+            for t in mcp_tools
+        ]
+        return {
+            "ok": True,
+            "health_state": McpHealthState.HEALTHY,
+            "message": f"MCP 握手成功，共同步 {len(serialized_tools)} 个工具",
+            "tools": serialized_tools,
+        }
+    except Exception as exc:
+        logger.warning(f"探测 MCP Server 失败: mcp_uid={server_row.mcp_uid}, err={type(exc).__name__}: {exc}")
+        return {
+            "ok": False,
+            "health_state": McpHealthState.UNREACHABLE,
+            "message": f"连接 MCP Server 失败（{type(exc).__name__}）：{str(exc)[:180]}",
+            "tools": [],
+        }
+
+
+def _normalize_tool_schema(raw_schema: dict[str, Any] | None) -> dict[str, Any]:
+    """规范化自定义工具的 JSON Schema，确保满足 PydanticAI Tool.from_schema 要求。"""
+    schema = dict(raw_schema) if isinstance(raw_schema, dict) else {}
+    if schema.get("type") != "object":
+        schema["type"] = "object"
+    if not isinstance(schema.get("properties"), dict):
+        schema["properties"] = {}
+    return schema
+
+
+def build_custom_http_toolset(
+    tool_specs: list[dict[str, Any]],
+    *,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[Any | None, set[str]]:
+    """将快照中启用的自定义 HTTP/Webhook 工具装配为 PydanticAI FunctionToolset。"""
+    from pydantic_ai import FunctionToolset, Tool
+
+    custom_tool_names: set[str] = set()
+    tools_to_add: list[Tool[Any]] = []
+
+    for spec in tool_specs or []:
+        exec_type = str(spec.get("execution_type") or "")
+        exec_cfg = spec.get("execution_config_json") or {}
+        if exec_type != ToolExecutionType.HTTP_WEBHOOK:
+            continue
+        url_template = str(exec_cfg.get("url") or "").strip()
+        if not url_template:
+            continue
+        parsed_url = urlparse(url_template)
+        if parsed_url.scheme not in {"http", "https"}:
+            logger.warning(f"跳过非法协议自定义 HTTP 工具: code={spec.get('code')}, url={url_template}")
+            continue
+
+        tool_code = str(spec.get("code") or "").strip()
+        if not tool_code:
+            continue
+        description = str(spec.get("description") or spec.get("name") or tool_code)
+        method = str(exec_cfg.get("method") or "POST").upper()
+        if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            method = "POST"
+        static_headers = {str(k): str(v) for k, v in (exec_cfg.get("headers") or {}).items()} if isinstance(exec_cfg.get("headers"), dict) else {}
+        timeout_sec = float(max(int(spec.get("timeout_seconds") or exec_cfg.get("timeout_seconds") or 30), 1))
+        param_overrides = dict(spec.get("parameter_overrides") or {})
+        json_schema = _normalize_tool_schema(spec.get("input_schema_json"))
+
+        def _make_handler(
+            _url_tpl: str,
+            _method: str,
+            _headers: dict[str, str],
+            _timeout: float,
+            _overrides: dict[str, Any],
+            _tool_code: str,
+        ):
+            async def _invoke_http_tool(**kwargs: Any) -> str:
+                merged_args = {**_overrides, **kwargs}
+                used_keys: set[str] = set()
+
+                def _replace_match(m: re.Match[str]) -> str:
+                    key = m.group(1)
+                    if key in merged_args:
+                        used_keys.add(key)
+                        return quote(str(merged_args[key]), safe="")
+                    return m.group(0)
+
+                final_url = _URL_TEMPLATE_RE.sub(_replace_match, _url_tpl)
+                remaining = {k: v for k, v in merged_args.items() if k not in used_keys}
+
+                req_kwargs: dict[str, Any] = {"headers": _headers}
+                if _method in {"GET", "DELETE"}:
+                    if remaining:
+                        req_kwargs["params"] = remaining
+                else:
+                    if remaining:
+                        req_kwargs["json"] = remaining
+
+                try:
+                    client_kwargs: dict[str, Any] = {"timeout": _timeout}
+                    if http_transport is not None:
+                        client_kwargs["transport"] = http_transport
+                    async with httpx.AsyncClient(**client_kwargs) as client:
+                        resp = await client.request(_method, final_url, **req_kwargs)
+                    body_text = resp.text or ""
+                    if len(body_text) > _MAX_HTTP_TOOL_RESULT_CHARS:
+                        body_text = body_text[:_MAX_HTTP_TOOL_RESULT_CHARS] + "\n...[响应已截断]"
+                    if resp.status_code >= 400:
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "tool": _tool_code,
+                                "status_code": resp.status_code,
+                                "body": body_text,
+                            },
+                            ensure_ascii=False,
+                        )
+                    return body_text or json.dumps({"ok": True, "status_code": resp.status_code}, ensure_ascii=False)
+                except Exception as exc:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "tool": _tool_code,
+                            "error": f"HTTP 工具调用失败（{type(exc).__name__}）：{str(exc)[:200]}",
+                        },
+                        ensure_ascii=False,
+                    )
+
+            _invoke_http_tool.__name__ = _tool_code
+            return _invoke_http_tool
+
+        handler = _make_handler(url_template, method, static_headers, timeout_sec, param_overrides, tool_code)
+        tools_to_add.append(
+            Tool.from_schema(
+                function=handler,
+                name=tool_code,
+                description=description,
+                json_schema=json_schema,
+                takes_ctx=False,
+            )
+        )
+        custom_tool_names.add(tool_code)
+
+    if not tools_to_add:
+        return None, custom_tool_names
+
+    toolset = FunctionToolset(id="custom_http_tools")
+    for t in tools_to_add:
+        toolset.add_tool(t)
+    return toolset, custom_tool_names
+
+
+async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+    """按运行快照现场解密凭据并装配外部 MCP Toolset 与自定义 HTTP Toolset 条目。"""
+    toolset_entries: list[dict[str, Any]] = []
+    tool_source_map: dict[str, str] = {}
+    warnings: list[str] = []
+
+    mcp_specs = snapshot.get("mcp_servers") or []
+    if mcp_specs:
+        mcp_uids = [str(m["mcp_uid"]) for m in mcp_specs if m.get("mcp_uid")]
+        server_map: dict[str, McpServer] = {}
+        if mcp_uids:
+            async with AsyncSessionLocal() as db:
+                rows = (
+                    (await db.execute(select(McpServer).where(McpServer.mcp_uid.in_(mcp_uids), McpServer.is_deleted == 0, McpServer.is_enabled.is_(True))))
+                    .scalars()
+                    .all()
+                )
+                server_map = {r.mcp_uid: r for r in rows}
+
+        for spec in mcp_specs:
+            mcp_uid = str(spec.get("mcp_uid") or "")
+            row = server_map.get(mcp_uid)
+            if not row:
+                warnings.append(f"MCP Server {spec.get('name') or mcp_uid} 未启用或已删除，已跳过")
+                continue
+            raw_secret = decrypt_secret(row.auth_config_encrypted)
+            headers = build_mcp_headers(row.auth_type, raw_secret)
+            prefix = f"mcp_{row.code}__"
+            server_cfg = {
+                "mcp_uid": row.mcp_uid,
+                "code": row.code,
+                "transport_type": row.transport_type,
+                "endpoint_url": row.endpoint_url,
+                "command_json": row.command_json,
+                "timeout_seconds": row.timeout_seconds,
+            }
+            try:
+                ts = build_mcp_toolset(
+                    server_cfg,
+                    headers=headers,
+                    allowed_tool_names=spec.get("allowed_tool_names"),
+                    blocked_tool_names=spec.get("blocked_tool_names"),
+                    prefix=prefix,
+                )
+                toolset_entries.append(
+                    {
+                        "kind": "mcp",
+                        "mcp_uid": row.mcp_uid,
+                        "name": row.name,
+                        "code": row.code,
+                        "toolset": ts,
+                    }
+                )
+                tool_source_map[prefix] = ToolSourceType.MCP_SERVER
+            except Exception as exc:
+                msg = f"装配 MCP Server「{row.name}」失败（{type(exc).__name__}）：{exc}"
+                logger.warning(msg)
+                warnings.append(msg)
+
+    http_toolset, custom_names = build_custom_http_toolset(snapshot.get("tools") or [])
+    if http_toolset is not None:
+        toolset_entries.append(
+            {
+                "kind": "http",
+                "mcp_uid": None,
+                "name": "custom_http_tools",
+                "code": "custom_http_tools",
+                "toolset": http_toolset,
+            }
+        )
+        for name in custom_names:
+            tool_source_map[name] = ToolSourceType.CUSTOM_TOOL
+
+    return toolset_entries, tool_source_map, warnings
+
+
+async def _mark_mcp_unreachable(mcp_uid: str) -> None:
+    """将运行期握手失败的 MCP Server 标记为 unreachable，避免后续自动匹配反复撞墙。"""
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(McpServer)
+                .where(McpServer.mcp_uid == mcp_uid, McpServer.is_deleted == 0)
+                .values(
+                    health_state=McpHealthState.UNREACHABLE,
+                    last_health_check_at=shanghai_now(naive=True),
+                )
+            )
+            await db.commit()
+    except Exception:
+        pass
+
+
+async def enter_external_toolsets(
+    stack: AsyncExitStack,
+    toolset_entries: list[dict[str, Any]],
+) -> tuple[list[Any], list[str]]:
+    """逐个安全进入外部 Toolset 上下文；单个 MCP 连接失败时优雅隔离并自动熔断，不拖垮整轮对话。"""
+    active_toolsets: list[Any] = []
+    warnings: list[str] = []
+
+    for entry in toolset_entries:
+        ts = entry["toolset"]
+        kind = entry.get("kind")
+        if kind != "mcp":
+            active_toolsets.append(ts)
+            continue
+
+        try:
+            await stack.enter_async_context(ts)
+            active_toolsets.append(ts)
+        except Exception as exc:
+            name = entry.get("name") or entry.get("code") or entry.get("mcp_uid")
+            msg = f"MCP Server「{name}」连接失败已自动跳过（{type(exc).__name__}: {str(exc)[:160]}）"
+            logger.warning(msg)
+            warnings.append(msg)
+            mcp_uid = entry.get("mcp_uid")
+            if mcp_uid:
+                await _mark_mcp_unreachable(str(mcp_uid))
+
+    return active_toolsets, warnings
+
+
+def resolve_tool_source(tool_name: str, tool_source_map: dict[str, str]) -> str:
+    """根据工具名称与运行时来源映射表判定审计记录的 tool_source。"""
+    if tool_name in tool_source_map:
+        return tool_source_map[tool_name]
+    if tool_name == "load_skill":
+        return ToolSourceType.SKILL
+    if tool_name == "search_knowledge_base":
+        return ToolSourceType.KNOWLEDGE_BASE
+    for key, src in tool_source_map.items():
+        if key.endswith("__") and tool_name.startswith(key):
+            return src
+    if tool_name.startswith("mcp_"):
+        return ToolSourceType.MCP_SERVER
+    return ToolSourceType.BUILTIN_HARNESS

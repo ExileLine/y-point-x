@@ -2,17 +2,17 @@
 # @Author  : yangyuexiong
 # @File    : tool_service.py
 
-import httpx
 import shortuuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import McpHealthState, McpTransportType
+from app.core.enums import McpHealthState
 from app.core.security import encrypt_secret, mask_secret
 from app.models.base import shanghai_now
 from app.models.tools.mcp_server import McpServer
 from app.models.tools.tool_definition import ToolDefinition
+from app.runtime.harness.external_toolsets import probe_and_sync_mcp_server
 from app.schemas.tools.tool import (
     McpServerCreateIn,
     McpServerUpdateIn,
@@ -50,6 +50,7 @@ def _serialize_mcp(item: McpServer) -> dict:
         "description": item.description,
         "transport_type": item.transport_type,
         "endpoint_url": item.endpoint_url,
+        "command_json": item.command_json,
         "auth_type": item.auth_type,
         "auth_config_masked": item.auth_config_masked,
         "has_auth_config": bool(item.auth_config_encrypted),
@@ -58,6 +59,7 @@ def _serialize_mcp(item: McpServer) -> dict:
         "last_health_check_at": item.last_health_check_at.strftime("%Y-%m-%d %H:%M:%S") if item.last_health_check_at else None,
         "cached_tools_json": item.cached_tools_json or [],
         "default_requires_approval": item.default_requires_approval,
+        "allow_auto_match": bool(item.allow_auto_match),
         "is_enabled": item.is_enabled,
     }
 
@@ -150,6 +152,7 @@ async def create_mcp_server(db: AsyncSession, payload: McpServerCreateIn, owner_
         health_state=McpHealthState.UNKNOWN,
         cached_tools_json=[],
         default_requires_approval=payload.default_requires_approval,
+        allow_auto_match=payload.allow_auto_match,
         is_enabled=payload.is_enabled,
         owner_id=owner_id,
     )
@@ -190,45 +193,21 @@ async def delete_mcp_server(db: AsyncSession, mcp_uid: str) -> None:
 
 
 async def test_mcp_server(db: AsyncSession, mcp_uid: str) -> dict:
-    """探测 MCP Server 端点连通性并更新健康状态。"""
+    """通过真实 MCP 协议探测连通性、同步工具目录快照并更新健康状态。"""
     item = (await db.execute(select(McpServer).where(McpServer.mcp_uid == mcp_uid, McpServer.is_deleted == 0))).scalars().first()
     if not item:
         raise CustomException(status_code=404, detail="MCP Server 不存在", custom_code=10002)
 
+    result = await probe_and_sync_mcp_server(item)
     item.last_health_check_at = shanghai_now(naive=True)
-    if item.transport_type == McpTransportType.STDIO:
-        item.health_state = McpHealthState.DEGRADED
-        await db.commit()
-        return {
-            "ok": False,
-            "health_state": item.health_state,
-            "message": "stdio 传输模式仅限本机白名单进程启动，不支持 HTTP 探测",
-        }
-
-    if not item.endpoint_url:
-        item.health_state = McpHealthState.UNREACHABLE
-        await db.commit()
-        return {
-            "ok": False,
-            "health_state": item.health_state,
-            "message": "未配置 MCP 端点 URL",
-        }
-
-    try:
-        async with httpx.AsyncClient(timeout=min(item.timeout_seconds, 10)) as client:
-            resp = await client.get(item.endpoint_url)
-        item.health_state = McpHealthState.HEALTHY if resp.status_code < 500 else McpHealthState.DEGRADED
-        await db.commit()
-        return {
-            "ok": resp.status_code < 500,
-            "health_state": item.health_state,
-            "message": f"端点已响应（HTTP {resp.status_code}）",
-        }
-    except Exception as exc:
-        item.health_state = McpHealthState.UNREACHABLE
-        await db.commit()
-        return {
-            "ok": False,
-            "health_state": item.health_state,
-            "message": f"连接 MCP Server 失败：{type(exc).__name__}",
-        }
+    item.health_state = result["health_state"]
+    if result["ok"]:
+        item.cached_tools_json = result.get("tools") or []
+    await db.commit()
+    return {
+        "ok": result["ok"],
+        "health_state": item.health_state,
+        "message": result["message"],
+        "tool_count": len(result.get("tools") or []),
+        "tools": result.get("tools") or [],
+    }

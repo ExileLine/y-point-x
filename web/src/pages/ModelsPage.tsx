@@ -1,9 +1,10 @@
-import { App as AntdApp, Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tabs, Tag } from "antd";
+import { App as AntdApp, Button, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tabs, Tag } from "antd";
 import { Pencil, Plus, RefreshCw, Search, Trash2, Wifi } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
   ApiError,
+  isEmbeddingModel,
   request,
   type DiscoveredModelItem,
   type ModelConfigItem,
@@ -29,6 +30,7 @@ export default function ModelsPage() {
   const [selectedDiscoveredCode, setSelectedDiscoveredCode] = useState<string | undefined>(undefined);
   const [providerForm] = Form.useForm();
   const [modelForm] = Form.useForm();
+  const watchedModelPurpose = Form.useWatch("model_purpose", modelForm) as "chat" | "embedding" | undefined;
 
   const providerMap = useMemo(() => {
     const map = new Map<string, ModelProviderItem>();
@@ -92,6 +94,7 @@ export default function ModelsPage() {
     modelForm.resetFields();
     modelForm.setFieldsValue({
       provider_uid: targetProviderUid,
+      model_purpose: "chat",
       supports_reasoning: true,
       supports_tools: true,
       supports_vision: false,
@@ -116,6 +119,7 @@ export default function ModelsPage() {
       provider_uid: model.provider_uid,
       model_code: model.model_code,
       display_name: model.display_name,
+      model_purpose: isEmbeddingModel(model) ? "embedding" : "chat",
       supports_reasoning: model.supports_reasoning,
       supports_tools: model.supports_tools,
       supports_vision: model.supports_vision,
@@ -135,12 +139,14 @@ export default function ModelsPage() {
     if (!modelCode) return;
     const found = discoveredModels.find((m) => m.model_code === modelCode);
     if (!found) return;
+    const isEmb = Boolean(found.is_embedding);
     modelForm.setFieldsValue({
       model_code: found.model_code,
       display_name: found.display_name || found.model_code,
-      supports_reasoning: found.supports_reasoning,
-      supports_tools: found.supports_tools,
-      supports_vision: found.supports_vision,
+      model_purpose: isEmb ? "embedding" : "chat",
+      supports_reasoning: isEmb ? false : found.supports_reasoning,
+      supports_tools: isEmb ? false : found.supports_tools,
+      supports_vision: isEmb ? false : found.supports_vision,
     });
   };
 
@@ -240,15 +246,25 @@ export default function ModelsPage() {
     const values = await modelForm.validateFields();
     setSavingModel(true);
     try {
+      const isEmb = values.model_purpose === "embedding";
+      const capabilities: string[] = isEmb
+        ? ["embedding"]
+        : [
+            "chat",
+            ...(values.supports_tools ? ["tool_calling"] : []),
+            ...(values.supports_reasoning ? ["reasoning"] : []),
+            ...(values.supports_vision ? ["vision"] : []),
+          ];
       const commonPayload = {
         display_name: String(values.display_name || "").trim(),
-        supports_reasoning: Boolean(values.supports_reasoning),
-        supports_tools: Boolean(values.supports_tools),
-        supports_vision: Boolean(values.supports_vision),
+        capabilities_json: capabilities,
+        supports_reasoning: isEmb ? false : Boolean(values.supports_reasoning),
+        supports_tools: isEmb ? false : Boolean(values.supports_tools),
+        supports_vision: isEmb ? false : Boolean(values.supports_vision),
         max_output_tokens: values.max_output_tokens ?? 8192,
         sort_order: values.sort_order ?? 0,
         is_enabled: Boolean(values.is_enabled),
-        is_default: Boolean(values.is_default),
+        is_default: isEmb ? false : Boolean(values.is_default),
       };
       if (editingModel) {
         await request(`/api/v1/llm/models/${editingModel.model_uid}`, {
@@ -417,6 +433,7 @@ export default function ModelsPage() {
                         key: "caps",
                         render: (_v, r) => (
                           <Space size={4} wrap>
+                            {isEmbeddingModel(r) ? <Tag color="purple">Embedding</Tag> : null}
                             {r.supports_reasoning ? <Tag color="blue">思考流</Tag> : null}
                             {r.supports_tools ? <Tag>Tool Calling</Tag> : null}
                             {r.supports_vision ? <Tag>Vision</Tag> : null}
@@ -617,7 +634,14 @@ export default function ModelsPage() {
                           {m.model_code}
                           {m.display_name && m.display_name !== m.model_code ? ` · ${m.display_name}` : ""}
                         </span>
-                        {m.already_added ? <Tag style={{ marginInlineEnd: 0 }}>已添加</Tag> : null}
+                        <Space size={4}>
+                          {m.is_embedding ? (
+                            <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+                              Embedding
+                            </Tag>
+                          ) : null}
+                          {m.already_added ? <Tag style={{ marginInlineEnd: 0 }}>已添加</Tag> : null}
+                        </Space>
                       </div>
                     ),
                   }))}
@@ -629,19 +653,29 @@ export default function ModelsPage() {
               <Input placeholder="例如：deepseek-reasoner / gpt-4o / claude-sonnet-4" disabled={Boolean(editingModel)} />
             </Form.Item>
             <Form.Item label="展示名称" name="display_name" rules={[{ required: true, message: "请输入展示名称" }]}>
-              <Input placeholder="例如：DeepSeek R1" />
+              <Input placeholder="例如：DeepSeek R1 / EmbeddingGemma" />
             </Form.Item>
-            <Space size={24} wrap>
-              <Form.Item label="支持思考流" name="supports_reasoning" valuePropName="checked">
-                <Switch />
-              </Form.Item>
-              <Form.Item label="支持工具调用" name="supports_tools" valuePropName="checked">
-                <Switch />
-              </Form.Item>
-              <Form.Item label="支持视觉理解" name="supports_vision" valuePropName="checked">
-                <Switch />
-              </Form.Item>
-            </Space>
+            <Form.Item label="模型用途" name="model_purpose">
+              <Segmented
+                options={[
+                  { value: "chat", label: "对话 / 推理模型" },
+                  { value: "embedding", label: "向量模型（Embedding）" },
+                ]}
+              />
+            </Form.Item>
+            {watchedModelPurpose !== "embedding" ? (
+              <Space size={24} wrap>
+                <Form.Item label="支持思考流" name="supports_reasoning" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item label="支持工具调用" name="supports_tools" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item label="支持视觉理解" name="supports_vision" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+              </Space>
+            ) : null}
             <Space size={16} style={{ width: "100%" }} wrap>
               <Form.Item label="最大输出 Token" name="max_output_tokens">
                 <InputNumber min={256} max={200000} step={1024} style={{ width: 150 }} />

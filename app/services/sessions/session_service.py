@@ -14,6 +14,7 @@ from app.models.runs.agent_run import AgentRun
 from app.models.runs.run_artifact import RunArtifact
 from app.models.runs.run_interrupt import RunInterrupt
 from app.models.runs.run_plan_task import RunPlanTask
+from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.session_message import SessionMessage
 from app.schemas.sessions.session import MessageFeedbackIn, SessionCreateIn, SessionUpdateIn
@@ -184,6 +185,30 @@ async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str) -
         )
     ).scalars().all()
 
+    tool_rows = (
+        await db.execute(
+            select(RunToolInvocation)
+            .where(RunToolInvocation.session_uid == session_uid, RunToolInvocation.is_deleted == 0)
+            .order_by(RunToolInvocation.id.asc())
+        )
+    ).scalars().all()
+    tools_by_run: dict[str, list[dict]] = {}
+    for t in tool_rows:
+        tools_by_run.setdefault(t.run_uid, []).append(
+            {
+                "invocation_uid": t.invocation_uid,
+                "tool_call_id": t.tool_call_id,
+                "run_uid": t.run_uid,
+                "tool_name": t.tool_name,
+                "tool_source": t.tool_source,
+                "state": t.state,
+                "arguments_json": t.arguments_json or {},
+                "result_preview": t.result_preview,
+                "duration_ms": t.duration_ms,
+                "error_message": t.error_message,
+            }
+        )
+
     plans_by_run: dict[str, dict] = {}
     target_root_uid = item.active_run_uid or item.last_run_uid
     if target_root_uid:
@@ -300,6 +325,7 @@ async def get_session_detail(db: AsyncSession, user_id: int, session_uid: str) -
         for i in interrupts
     ]
     data["plans"] = plans_by_run
+    data["tool_invocations"] = tools_by_run
     return data
 
 

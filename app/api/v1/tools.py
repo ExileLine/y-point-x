@@ -102,11 +102,21 @@ async def delete_mcp_server(
     return api_response(code=204)
 
 
-@router.post("/mcp-servers/{mcp_uid}/test", summary="测试 MCP Server 连通性")
+@router.post("/mcp-servers/{mcp_uid}/test", summary="测试 MCP Server 连通性并同步工具")
 async def test_mcp_server(
     mcp_uid: str,
     _admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """探测 MCP Server 健康状态并落库。"""
+    """通过真实 MCP 协议探测健康状态、拉取工具目录快照并落库。"""
+    return api_response(data=await tool_service.test_mcp_server(db, mcp_uid))
+
+
+@router.post("/mcp-servers/{mcp_uid}/sync-tools", summary="同步 MCP Server 工具目录")
+async def sync_mcp_server_tools(
+    mcp_uid: str,
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """通过真实 MCP 协议连接服务端并同步工具列表到 cached_tools_json。"""
     return api_response(data=await tool_service.test_mcp_server(db, mcp_uid))

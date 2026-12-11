@@ -85,6 +85,7 @@ class McpServerCreateIn(BaseModel):
     auth_config_raw: str | None = Field(default=None, max_length=2048, description="明文鉴权凭据（服务端加密保存）", examples=[None])
     timeout_seconds: int = Field(default=30, ge=1, le=300, description="超时秒数", examples=[30])
     default_requires_approval: bool = Field(default=False, description="默认需审批", examples=[False])
+    allow_auto_match: bool = Field(default=True, description="是否允许对话按消息自动匹配挂载", examples=[True])
     is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
 
 
@@ -100,6 +101,7 @@ class McpServerUpdateIn(BaseModel):
     auth_config_raw: str | None = Field(default=None, max_length=2048, description="新鉴权凭据（留空保持不变）", examples=[None])
     timeout_seconds: int | None = Field(default=None, ge=1, le=300, description="超时秒数", examples=[30])
     default_requires_approval: bool | None = Field(default=None, description="默认需审批", examples=[False])
+    allow_auto_match: bool | None = Field(default=None, description="是否允许对话按消息自动匹配挂载", examples=[True])
     is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
 
 
@@ -121,4 +123,5 @@ class McpServerOut(BaseModel):
     health_state: str = Field(description="健康状态", examples=["unknown"])
     cached_tools_json: list[dict[str, Any]] = Field(default_factory=list, description="同步缓存工具目录", examples=[[]])
     default_requires_approval: bool = Field(description="默认需审批", examples=[False])
+    allow_auto_match: bool = Field(default=True, description="是否允许自动匹配", examples=[True])
     is_enabled: bool = Field(description="是否启用", examples=[True])

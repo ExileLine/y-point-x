@@ -16,7 +16,7 @@ import { ArrowLeft, Save } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
-import { ApiError, request, type AgentItem, type ModelConfigItem } from "../api";
+import { ApiError, isEmbeddingModel, request, type AgentItem, type ModelConfigItem } from "../api";
 
 interface SimpleResource {
   uid: string;
@@ -134,10 +134,12 @@ export default function AgentEditorPage() {
     }
   };
 
-  const modelOptions = models.map((m) => ({
-    value: m.model_uid,
-    label: m.is_enabled ? `${m.display_name} (${m.model_code})` : `${m.display_name}（已停用）`,
-  }));
+  const modelOptions = models
+    .filter((m) => !isEmbeddingModel(m))
+    .map((m) => ({
+      value: m.model_uid,
+      label: m.is_enabled ? `${m.display_name} (${m.model_code})` : `${m.display_name}（已停用）`,
+    }));
   if (agent?.model_uid && !modelOptions.some((o) => o.value === agent.model_uid)) {
     modelOptions.unshift({ value: agent.model_uid, label: `${agent.model_uid}（历史模型已移除）` });
   }
