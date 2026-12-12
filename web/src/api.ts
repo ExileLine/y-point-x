@@ -722,13 +722,26 @@ export interface KbRetrieveResult {
   hits: KbRetrieveHit[];
 }
 
-export async function uploadKbDocument(kbUid: string, file: File): Promise<KbDocumentItem> {
+export async function uploadKbDocument(
+  kbUid: string,
+  file: File,
+  options?: { enableOcr?: boolean; ocrMaxPages?: number },
+): Promise<KbDocumentItem & { ocr_pages_count?: number; parse_status?: string }> {
   const form = new FormData();
   form.append("file", file);
-  return request<KbDocumentItem>(`/api/v1/knowledge-bases/${kbUid}/documents`, {
-    method: "POST",
-    body: form,
-  });
+  if (options?.enableOcr) {
+    form.append("enable_ocr", "true");
+    if (options.ocrMaxPages) {
+      form.append("ocr_max_pages", String(options.ocrMaxPages));
+    }
+  }
+  return request<KbDocumentItem & { ocr_pages_count?: number; parse_status?: string }>(
+    `/api/v1/knowledge-bases/${kbUid}/documents`,
+    {
+      method: "POST",
+      body: form,
+    },
+  );
 }
 
 export interface ApiKeyItem {

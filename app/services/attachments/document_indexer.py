@@ -4,6 +4,8 @@
 
 """大附件与长文档结构化解析、章节/页码目录索引、全文检索及可插拔 Vision LLM OCR 引擎。"""
 
+import csv
+from html.parser import HTMLParser
 import io
 import json
 from pathlib import Path
@@ -251,6 +253,346 @@ def extract_pdf_structured(raw_bytes: bytes) -> dict[str, Any]:
     return {"full_text": fallback, "page_count": 0, "pages": [], "pdf_toc": [], "scanned_pages": []}
 
 
+def _pptx_slide_number(name: str) -> int:
+    m = re.search(r"slide(\d+)\.xml$", name)
+    return int(m.group(1)) if m else 0
+
+
+def extract_pptx_structured(raw_bytes: bytes) -> dict[str, Any]:
+    """纯标准库解析 OOXML .pptx 幻灯片（标题、正文、Markdown 表格与演讲者备注）。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except zipfile.BadZipFile:
+        return {"full_text": "", "page_count": 0, "pages": [], "pdf_toc": [], "scanned_pages": []}
+
+    ns_a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    ns_p = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+    parts: list[str] = []
+    pages_meta: list[dict[str, Any]] = []
+    cursor = 0
+
+    with zf:
+        slide_names = sorted(
+            [n for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)],
+            key=_pptx_slide_number,
+        )[:200]
+
+        for idx, slide_name in enumerate(slide_names, start=1):
+            try:
+                root = ET.fromstring(zf.read(slide_name))
+            except Exception:
+                continue
+
+            title = ""
+            paragraphs: list[str] = []
+            tables_md: list[str] = []
+
+            for sp in root.iter(f"{ns_p}sp"):
+                ph = sp.find(f".//{ns_p}ph")
+                ph_type = (ph.attrib.get("type", "") if ph is not None else "").lower()
+                sp_lines: list[str] = []
+                for p_el in sp.iter(f"{ns_a}p"):
+                    line = "".join((t.text or "") for t in p_el.iter(f"{ns_a}t")).strip()
+                    if line:
+                        sp_lines.append(line)
+                if not sp_lines:
+                    continue
+                if ph_type in {"title", "ctrtitle"} and not title:
+                    title = " ".join(sp_lines)
+                else:
+                    paragraphs.extend(sp_lines)
+
+            for tbl_el in root.iter(f"{ns_a}tbl"):
+                tbl_rows: list[list[str]] = []
+                for tr in tbl_el.findall(f"{ns_a}tr"):
+                    cells: list[str] = []
+                    for tc in tr.findall(f"{ns_a}tc"):
+                        cell_txt = " ".join(
+                            "".join((t.text or "") for t in p_el.iter(f"{ns_a}t")).strip()
+                            for p_el in tc.iter(f"{ns_a}p")
+                        ).strip()
+                        cells.append(cell_txt)
+                    if any(cells):
+                        tbl_rows.append(cells)
+                md_tbl = _table_to_markdown(tbl_rows[:100])
+                if md_tbl:
+                    tables_md.append(md_tbl)
+
+            if not title and paragraphs:
+                title = paragraphs.pop(0)
+
+            slide_num = _pptx_slide_number(slide_name) or idx
+            notes_path = f"ppt/notesSlides/notesSlide{slide_num}.xml"
+            notes_text = ""
+            if notes_path in zf.namelist():
+                try:
+                    n_root = ET.fromstring(zf.read(notes_path))
+                    note_lines = [
+                        "".join((t.text or "") for t in p_el.iter(f"{ns_a}t")).strip()
+                        for p_el in n_root.iter(f"{ns_a}p")
+                    ]
+                    notes_text = "\n".join(ln for ln in note_lines if ln and not ln.isdigit())
+                except Exception:
+                    notes_text = ""
+
+            sec_lines = [f"## 第 {idx} 页：{title or f'幻灯片 {idx}'}"]
+            if paragraphs:
+                sec_lines.extend(paragraphs)
+            if tables_md:
+                sec_lines.extend(tables_md)
+            if notes_text:
+                sec_lines.append(f"> 演讲者备注：{notes_text}")
+
+            block = "\n\n".join(sec_lines)
+            if parts:
+                cursor += 2
+            start_char = cursor
+            parts.append(block)
+            cursor += len(block)
+            pages_meta.append(
+                {
+                    "page": idx,
+                    "start_char": start_char,
+                    "end_char": cursor,
+                    "chars": len(block),
+                    "is_scanned": False,
+                    "ocr_done": False,
+                }
+            )
+
+    return {
+        "full_text": "\n\n".join(parts).strip(),
+        "page_count": len(pages_meta),
+        "pages": pages_meta,
+        "pdf_toc": [],
+        "scanned_pages": [],
+    }
+
+
+def _xlsx_col_ref_to_index(cell_ref: str) -> int:
+    letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def extract_xlsx_structured(raw_bytes: bytes) -> dict[str, Any]:
+    """纯标准库解析 OOXML .xlsx 工作簿，按工作表转为 Markdown 管道表格。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except zipfile.BadZipFile:
+        return {"full_text": "", "page_count": 0, "pages": [], "pdf_toc": [], "scanned_pages": []}
+
+    ns_main = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    ns_rel = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    blocks: list[str] = []
+
+    with zf:
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            try:
+                ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in ss_root.findall(f"{ns_main}si"):
+                    shared_strings.append("".join((t.text or "") for t in si.iter(f"{ns_main}t")))
+            except Exception:
+                shared_strings = []
+
+        sheet_targets: list[tuple[str, str]] = []
+        if "xl/workbook.xml" in zf.namelist() and "xl/_rels/workbook.xml.rels" in zf.namelist():
+            try:
+                rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                rel_map = {r.attrib.get("Id", ""): r.attrib.get("Target", "") for r in rels_root}
+                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                for sh in wb_root.findall(f".//{ns_main}sheet"):
+                    name = sh.attrib.get("name") or "Sheet"
+                    rid = sh.attrib.get(f"{ns_rel}id", "")
+                    target = rel_map.get(rid, "").lstrip("/")
+                    if target and not target.startswith("xl/"):
+                        target = f"xl/{target}"
+                    if target in zf.namelist():
+                        sheet_targets.append((name, target))
+            except Exception:
+                sheet_targets = []
+
+        if not sheet_targets:
+            for idx, name in enumerate(sorted(n for n in zf.namelist() if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)), start=1):
+                sheet_targets.append((f"Sheet{idx}", name))
+
+        for sheet_name, target in sheet_targets[:30]:
+            try:
+                root = ET.fromstring(zf.read(target))
+            except Exception:
+                continue
+            raw_rows: list[list[str]] = []
+            for row_el in root.findall(f".//{ns_main}sheetData/{ns_main}row"):
+                row_vals: list[str] = []
+                for c_el in row_el.findall(f"{ns_main}c"):
+                    ref = c_el.attrib.get("r", "")
+                    col_idx = _xlsx_col_ref_to_index(ref) if ref else len(row_vals)
+                    while len(row_vals) <= col_idx:
+                        row_vals.append("")
+                    c_type = c_el.attrib.get("t", "")
+                    val = ""
+                    if c_type == "inlineStr":
+                        val = "".join((t.text or "") for t in c_el.iter(f"{ns_main}t"))
+                    else:
+                        v_el = c_el.find(f"{ns_main}v")
+                        if v_el is not None and v_el.text is not None:
+                            raw_v = v_el.text
+                            if c_type == "s":
+                                try:
+                                    val = shared_strings[int(raw_v)]
+                                except Exception:
+                                    val = raw_v
+                            elif c_type == "b":
+                                val = "TRUE" if raw_v == "1" else "FALSE"
+                            else:
+                                val = raw_v
+                    row_vals[col_idx] = val.strip()
+                if any(row_vals):
+                    raw_rows.append(row_vals)
+                if len(raw_rows) >= 500:
+                    break
+
+            md_tbl = _table_to_markdown(raw_rows)
+            if md_tbl:
+                blocks.append(f"## 工作表：{sheet_name}\n\n{md_tbl}")
+
+    return {"full_text": "\n\n".join(blocks).strip(), "page_count": 0, "pages": [], "pdf_toc": [], "scanned_pages": []}
+
+
+def extract_delimited_structured(raw_bytes: bytes, *, delimiter: str = ",") -> dict[str, Any]:
+    """解析 CSV / TSV 表格为结构化 Markdown 管道表格（保留表头上下文）。"""
+    text = decode_text_bytes(raw_bytes).strip()
+    if not text:
+        return {"full_text": "", "page_count": 0, "pages": [], "pdf_toc": [], "scanned_pages": []}
+    try:
+        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+        rows = [row for row in reader if any(cell.strip() for cell in row)][:1000]
+        if len(rows) >= 2 and 2 <= max(len(r) for r in rows) <= 24:
+            md = _table_to_markdown(rows)
+            if md:
+                return {"full_text": md, "page_count": 0, "pages": [], "pdf_toc": [], "scanned_pages": []}
+    except Exception:
+        pass
+    return {"full_text": text, "page_count": 0, "pages": [], "pdf_toc": [], "scanned_pages": []}
+
+
+class _HtmlToMarkdownParser(HTMLParser):
+    """轻量标准库 HTML -> 结构化 Markdown 解析器（剥离脚本样式，保留标题/列表/表格）。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._blocks: list[str] = []
+        self._buf: list[str] = []
+        self._heading_level = 0
+        self._in_li = False
+        self._in_table = False
+        self._table_rows: list[list[str]] = []
+        self._cur_row: list[str] = []
+        self._in_cell = False
+        self._cell_buf: list[str] = []
+
+    def _flush_buf(self) -> None:
+        text = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+        self._buf.clear()
+        if not text:
+            return
+        if self._heading_level > 0:
+            self._blocks.append(f"{'#' * self._heading_level} {text}")
+        elif self._in_li:
+            self._blocks.append(f"- {text}")
+        else:
+            self._blocks.append(text)
+
+    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "svg"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in {"h1", "h2", "h3", "h4"}:
+            self._flush_buf()
+            self._heading_level = int(t[1])
+        elif t in {"p", "div", "section", "article", "blockquote"}:
+            self._flush_buf()
+        elif t == "li":
+            self._flush_buf()
+            self._in_li = True
+        elif t == "br":
+            if self._in_cell:
+                self._cell_buf.append(" ")
+            else:
+                self._buf.append("\n")
+        elif t == "table":
+            self._flush_buf()
+            self._in_table = True
+            self._table_rows = []
+        elif t == "tr" and self._in_table:
+            self._cur_row = []
+        elif t in {"td", "th"} and self._in_table:
+            self._in_cell = True
+            self._cell_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "svg"}:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if t in {"h1", "h2", "h3", "h4"}:
+            self._flush_buf()
+            self._heading_level = 0
+        elif t in {"p", "div", "section", "article", "blockquote"}:
+            self._flush_buf()
+        elif t == "li":
+            self._flush_buf()
+            self._in_li = False
+        elif t in {"td", "th"} and self._in_cell:
+            self._cur_row.append(re.sub(r"\s+", " ", "".join(self._cell_buf)).strip())
+            self._cell_buf.clear()
+            self._in_cell = False
+        elif t == "tr" and self._in_table:
+            if any(self._cur_row):
+                self._table_rows.append(self._cur_row)
+            self._cur_row = []
+        elif t == "table" and self._in_table:
+            md_tbl = _table_to_markdown(self._table_rows)
+            if md_tbl:
+                self._blocks.append(md_tbl)
+            self._table_rows = []
+            self._in_table = False
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not data:
+            return
+        if self._in_cell:
+            self._cell_buf.append(data)
+        else:
+            self._buf.append(data)
+
+    def to_markdown(self) -> str:
+        self._flush_buf()
+        return "\n\n".join(self._blocks).strip()
+
+
+def extract_html_structured(raw_bytes: bytes) -> dict[str, Any]:
+    """将 HTML 页面清洗并转换为保留标题、列表与表格的结构化 Markdown。"""
+    raw_text = decode_text_bytes(raw_bytes)
+    parser = _HtmlToMarkdownParser()
+    try:
+        parser.feed(raw_text)
+        parser.close()
+        md = parser.to_markdown()
+    except Exception:
+        md = re.sub(r"<[^>]+>", " ", raw_text).strip()
+    return {"full_text": md, "page_count": 0, "pages": [], "pdf_toc": [], "scanned_pages": []}
+
+
 def _char_to_page(char_pos: int, pages: list[dict[str, Any]]) -> int | None:
     """根据字符偏移定位对应的 PDF 页码。"""
     if not pages:
@@ -400,12 +742,25 @@ def parse_document_structured(raw_bytes: bytes, filename: str, mime_type: str) -
     ext = Path(filename).suffix.lower()
     is_pdf = ext == ".pdf" or mime_type == "application/pdf"
     is_docx = ext == ".docx" or mime_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    is_pptx = ext == ".pptx" or mime_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    is_xlsx = ext == ".xlsx" or mime_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    is_html = ext in {".html", ".htm"} or mime_type == "text/html"
 
     try:
         if is_docx:
             extracted = extract_docx_structured(raw_bytes)
         elif is_pdf:
             extracted = extract_pdf_structured(raw_bytes)
+        elif is_pptx:
+            extracted = extract_pptx_structured(raw_bytes)
+        elif is_xlsx:
+            extracted = extract_xlsx_structured(raw_bytes)
+        elif ext == ".csv" or mime_type == "text/csv":
+            extracted = extract_delimited_structured(raw_bytes, delimiter=",")
+        elif ext == ".tsv" or mime_type == "text/tab-separated-values":
+            extracted = extract_delimited_structured(raw_bytes, delimiter="\t")
+        elif is_html:
+            extracted = extract_html_structured(raw_bytes)
         else:
             extracted = {
                 "full_text": decode_text_bytes(raw_bytes).strip(),
@@ -950,3 +1305,53 @@ async def ocr_pdf_attachment_pages(
         "total_chars": new_total_chars,
         "page_texts": {str(k): v for k, v in ocr_results.items()},
     }
+
+
+async def ocr_pdf_bytes_pages(
+    db: AsyncSession,
+    raw_bytes: bytes,
+    *,
+    page_numbers: list[int],
+    max_pages: int = 10,
+    preferred_model_cfg: dict[str, Any] | None = None,
+    ocr_page_fn: OcrPageCallback | None = None,
+) -> dict[int, str]:
+    """直接对内存中的 PDF 指定页码列表执行视觉 OCR（供知识库上传扫描件复用）。"""
+    conf = get_config()
+    if not conf.ATTACHMENT_OCR_ENABLED:
+        raise CustomException(status_code=400, detail="服务端未开启视觉 OCR 功能（ATTACHMENT_OCR_ENABLED=False）", custom_code=10005)
+    try:
+        import pymupdf  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise CustomException(status_code=500, detail="服务端未安装 PyMuPDF，无法渲染 PDF 页面", custom_code=10005) from exc
+
+    model_cfg: dict[str, Any] | None = None
+    if ocr_page_fn is None:
+        model_cfg = await _resolve_vision_model_cfg(db, preferred_model_cfg=preferred_model_cfg)
+        if not model_cfg:
+            raise CustomException(
+                status_code=400,
+                detail="未找到已启用的视觉模型（Vision），请先在「模型管理」启用一个支持视觉理解的模型后再开启扫描件 OCR",
+                custom_code=10005,
+            )
+
+    doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+    try:
+        total_pages = int(doc.page_count)
+        targets = [p for p in sorted(set(int(x) for x in page_numbers)) if 1 <= p <= total_pages][: max(1, int(max_pages))]
+        rendered: list[tuple[int, bytes]] = []
+        for pno in targets:
+            pix = doc.load_page(pno - 1).get_pixmap(dpi=150)
+            rendered.append((pno, pix.tobytes("png")))
+    finally:
+        doc.close()
+
+    results: dict[int, str] = {}
+    for pno, png_bytes in rendered:
+        if ocr_page_fn is not None:
+            txt = await ocr_page_fn(pno, png_bytes)
+        else:
+            assert model_cfg is not None
+            txt = await _default_vision_ocr_page(model_cfg, pno, png_bytes)
+        results[pno] = (txt or "").strip()
+    return results

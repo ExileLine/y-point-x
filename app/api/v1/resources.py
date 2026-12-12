@@ -251,9 +251,11 @@ async def list_kb_documents(
 @router.post("/knowledge-bases/{kb_uid}/documents", summary="上传知识库文档并自动切片索引")
 async def upload_kb_document(
     kb_uid: str,
-    file: UploadFile = File(..., description="文档文件（TXT/MD/代码/DOCX/PDF）"),
+    file: UploadFile = File(..., description="文档文件（TXT/MD/HTML/CSV/TSV/DOCX/PPTX/XLSX/PDF）"),
     chunk_size: int = Form(default=650, ge=120, le=4000, description="切片目标字符数"),
     chunk_overlap: int = Form(default=100, ge=0, le=1000, description="切片重叠字符数"),
+    enable_ocr: bool = Form(default=False, description="扫描件 PDF 是否自动调用视觉模型 OCR"),
+    ocr_max_pages: int = Form(default=10, ge=1, le=20, description="扫描件单次最多 OCR 页数"),
     admin: Admin = Depends(check_admin_existence),
     db: AsyncSession = Depends(get_db_session),
 ):
@@ -265,6 +267,8 @@ async def upload_kb_document(
         file=file,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
+        enable_ocr=enable_ocr,
+        ocr_max_pages=ocr_max_pages,
     )
     return api_response(http_code=201, code=201, data=data, message="文档已解析入库")
 

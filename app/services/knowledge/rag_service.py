@@ -16,6 +16,7 @@ import shortuuid
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import KnowledgeBaseState, KnowledgeRetrievalMode, ModelProviderType
 from app.core.security import decrypt_secret
@@ -25,10 +26,9 @@ from app.models.knowledge.kb_document import KbDocument
 from app.models.knowledge.knowledge_base import KnowledgeBase
 from app.models.llm.model_config import ModelConfig
 from app.models.llm.model_provider import ModelProvider
-from app.services.attachments.attachment_service import extract_document_text
+from app.services.attachments import document_indexer
 from app.services.knowledge.pgvector_store import search_chunks_pgvector, sync_chunk_vectors_pgvector
 
-_MAX_KB_DOC_BYTES = 15 * 1024 * 1024  # 15 MB
 _EN_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
 _ZH_BLOCK_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _H1_RE = re.compile(r"(?m)^\s*#\s+(.+?)\s*$")
@@ -316,9 +316,11 @@ async def upload_kb_document(
     file: UploadFile,
     chunk_size: int = 650,
     chunk_overlap: int = 100,
+    enable_ocr: bool = False,
+    ocr_max_pages: int = 10,
     http_transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """上传知识库文档：解析正文 → 智能切片 → 可选 Embedding 向量化 → 持久化。"""
+    """上传知识库文档：多格式结构化解析（最高 50 MB / 50 万字，支持可选扫描件 OCR）→ 切片 → 向量化。"""
     kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.kb_uid == kb_uid, KnowledgeBase.is_deleted == 0))).scalars().first()
     if not kb:
         raise CustomException(status_code=404, detail="知识库不存在", custom_code=10002)
@@ -326,16 +328,49 @@ async def upload_kb_document(
     raw_bytes = await file.read()
     if not raw_bytes:
         raise CustomException(status_code=400, detail="上传文档内容不能为空", custom_code=10001)
-    if len(raw_bytes) > _MAX_KB_DOC_BYTES:
-        raise CustomException(status_code=400, detail="文档体积超过上限（最大 15 MB）", custom_code=10005)
+    max_mb = max(15, int(get_config().ATTACHMENT_MAX_FILE_MB or 50))
+    if len(raw_bytes) > max_mb * 1024 * 1024:
+        raise CustomException(status_code=400, detail=f"文档体积超过上限（最大 {max_mb} MB）", custom_code=10005)
 
     filename = (file.filename or "document.txt").replace("\\", "/").split("/")[-1].strip()[:200] or "document.txt"
     mime_type = (file.content_type or "text/plain").split(";", 1)[0].strip().lower()
-    extracted, parse_status = extract_document_text(raw_bytes, filename, mime_type)
+    parsed = document_indexer.parse_document_structured(raw_bytes, filename, mime_type)
+    parse_status = str(parsed.get("parse_status") or "failed")
+    idx_meta = parsed.get("index") or {}
+    scanned_pages = list(idx_meta.get("scanned_pages") or [])
+    extracted = str(parsed.get("full_text") or "").strip()
+    ocr_pages_count = 0
+
+    if parse_status in {"needs_ocr", "partial_ocr"} and scanned_pages:
+        if enable_ocr:
+            ocr_map = await document_indexer.ocr_pdf_bytes_pages(
+                db,
+                raw_bytes,
+                page_numbers=scanned_pages,
+                max_pages=max(1, min(int(ocr_max_pages or 10), 20)),
+            )
+            ocr_pages_count = len(ocr_map)
+            pages_meta = list(idx_meta.get("pages") or [])
+            page_blocks: dict[int, str] = {}
+            for p in pages_meta:
+                pno = int(p["page"])
+                page_blocks[pno] = extracted[int(p["start_char"]) : int(p["end_char"])]
+            for pno, ocr_txt in ocr_map.items():
+                page_blocks[pno] = f"[第 {pno} 页（OCR）]\n{ocr_txt}" if ocr_txt else f"[第 {pno} 页（OCR 无文字）]"
+            total_pages = int(idx_meta.get("page_count") or len(page_blocks))
+            extracted = "\n\n".join(page_blocks.get(i, f"[第 {i} 页]") for i in range(1, total_pages + 1)).strip()
+            parse_status = "ocr_parsed" if ocr_pages_count >= len(scanned_pages) else "partial_ocr"
+        elif parse_status == "needs_ocr":
+            raise CustomException(
+                status_code=400,
+                detail=f"「{filename}」为扫描件 PDF（检测到 {len(scanned_pages)} 页纯图像），请勾选「扫描件 OCR」开关后重新上传",
+                custom_code=10005,
+            )
+
     if not extracted:
         raise CustomException(
             status_code=400,
-            detail=f"未能从「{filename}」提取有效文本（status={parse_status}），请上传 TXT/MD/代码/DOCX 或含可提取文字的 PDF",
+            detail=f"未能从「{filename}」提取有效文本（status={parse_status}），支持 TXT/MD/HTML/CSV/TSV/DOCX/PPTX/XLSX/PDF",
             custom_code=10005,
         )
 
@@ -403,6 +438,10 @@ async def upload_kb_document(
     res = _serialize_doc(doc)
     res["embedded"] = vectors is not None
     res["embedding_dim"] = len(vectors[0]) if vectors else 0
+    res["parse_status"] = parse_status
+    res["page_count"] = int(idx_meta.get("page_count") or 0)
+    res["ocr_pages_count"] = ocr_pages_count
+    res["truncated"] = bool(idx_meta.get("truncated"))
     return res
 
 

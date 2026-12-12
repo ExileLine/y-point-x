@@ -16,6 +16,7 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
 } from "antd";
 import { BookOpen, Eye, FileUp, LayoutGrid, List, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -80,6 +81,7 @@ export default function KnowledgeBasesPage() {
   const [kbDocsPageSize, setKbDocsPageSize] = useState(20);
   const [loadingKbDocs, setLoadingKbDocs] = useState(false);
   const [uploadingDoc, setUploadingDoc] = useState(false);
+  const [enableOcrOnUpload, setEnableOcrOnUpload] = useState(false);
   const [reindexingKb, setReindexingKb] = useState(false);
   const [inspectDoc, setInspectDoc] = useState<KbDocumentItem | null>(null);
   const [docChunks, setDocChunks] = useState<KbChunkItem[]>([]);
@@ -244,8 +246,11 @@ export default function KnowledgeBasesPage() {
     let okCount = 0;
     try {
       for (const file of Array.from(files)) {
-        const doc = await uploadKbDocument(activeKb.kb_uid, file);
+        const doc = await uploadKbDocument(activeKb.kb_uid, file, { enableOcr: enableOcrOnUpload });
         okCount += 1;
+        if (doc.ocr_pages_count && doc.ocr_pages_count > 0) {
+          message.info(`${file.name} 已完成 ${doc.ocr_pages_count} 页视觉 OCR 并切分 ${doc.chunk_count} 块`);
+        }
         if (doc.error_message) {
           message.warning(`${file.name} 已入库（${doc.chunk_count} 分块）：${doc.error_message}`);
         }
@@ -644,20 +649,28 @@ export default function KnowledgeBasesPage() {
                 ref={kbFileInputRef}
                 type="file"
                 multiple
-                accept=".txt,.md,.markdown,.pdf,.docx,.csv,.json,.yaml,.yml,.py,.ts,.tsx,.js,.sql,.log"
+                accept=".txt,.md,.markdown,.pdf,.docx,.pptx,.xlsx,.csv,.tsv,.html,.htm,.json,.yaml,.yml,.py,.ts,.tsx,.js,.sql,.log"
                 style={{ display: "none" }}
                 onChange={(e) => void handleUploadKbFiles(e.target.files)}
               />
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                <Space size={8} wrap>
-                  <Button
-                    type="primary"
-                    icon={<FileUp size={14} />}
-                    loading={uploadingDoc}
-                    onClick={() => kbFileInputRef.current?.click()}
-                  >
-                    上传文档
-                  </Button>
+                <Space size={10} wrap>
+                  <Tooltip title="支持 PDF / DOCX / PPTX / XLSX / CSV / HTML / MD / TXT，最高 50 MB / 50 万字">
+                    <Button
+                      type="primary"
+                      icon={<FileUp size={14} />}
+                      loading={uploadingDoc}
+                      onClick={() => kbFileInputRef.current?.click()}
+                    >
+                      上传文档
+                    </Button>
+                  </Tooltip>
+                  <Tooltip title="开启后上传扫描件 PDF 将自动调用平台视觉模型识别前 10 页并入库">
+                    <Space size={6} style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
+                      <Switch size="small" checked={enableOcrOnUpload} onChange={setEnableOcrOnUpload} />
+                      <span>扫描件 OCR</span>
+                    </Space>
+                  </Tooltip>
                   <Button
                     icon={<RefreshCw size={14} />}
                     loading={reindexingKb}

@@ -69,7 +69,7 @@ _TEXT_DOC_EXTS = {
     ".conf",
     ".env",
 }
-_DOC_EXTS = _TEXT_DOC_EXTS | {".pdf", ".docx"}
+_DOC_EXTS = _TEXT_DOC_EXTS | {".pdf", ".docx", ".pptx", ".xlsx"}
 
 
 def _safe_filename(raw_name: str | None, fallback: str) -> str:
@@ -96,6 +96,8 @@ def _detect_kind_and_mime(filename: str, content_type: str | None) -> tuple[str,
         "application/pdf",
         "application/xml",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     }:
         guessed = raw_mime or mimetypes.guess_type(filename)[0] or "text/plain"
         safe_ext = ext if ext in _DOC_EXTS else ".txt"
@@ -103,7 +105,10 @@ def _detect_kind_and_mime(filename: str, content_type: str | None) -> tuple[str,
 
     raise CustomException(
         status_code=400,
-        detail=f"暂不支持该文件类型（{ext or raw_mime or '未知'}），目前支持常见图片（PNG/JPG/WebP/GIF）及文档/代码（TXT/MD/JSON/CSV/PDF/DOCX/源码）",
+        detail=(
+            f"暂不支持该文件类型（{ext or raw_mime or '未知'}），目前支持常见图片（PNG/JPG/WebP/GIF）"
+            "及文档/表格/幻灯片/代码（TXT/MD/JSON/CSV/TSV/HTML/PDF/DOCX/PPTX/XLSX/源码）"
+        ),
         custom_code=10005,
     )
 

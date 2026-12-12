@@ -4984,3 +4984,223 @@ def test_sandbox_governance_concurrency_whitelist_quota_and_audit(monkeypatch):
     finally:
         sandbox_governance.reset_governance_state_for_tests()
         assert SimpleNamespace(ok=True).ok is True
+
+
+def test_kb_multiformat_longdoc_pptx_xlsx_html_and_ocr_ingestion(monkeypatch):
+    """验证知识库与附件统一支持 PPTX/XLSX/HTML/超长文档（>6万字不截断）及扫描件 PDF 视觉 OCR 入库召回。"""
+    from io import BytesIO
+    import uuid
+    import zipfile
+
+    import pymupdf  # type: ignore[import-not-found]
+
+    from app.services.attachments import document_indexer
+
+    suffix = uuid.uuid4().hex[:6]
+
+    # 1. 构造 .pptx（含标题、正文、表格与演讲者备注）
+    pptx_buf = BytesIO()
+    with zipfile.ZipFile(pptx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                "<p:cSld><p:spTree>"
+                '<p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+                "<p:txBody><a:p><a:r><a:t>电网安全架构评审</a:t></a:r></a:p></p:txBody></p:sp>"
+                "<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr>"
+                "<p:txBody><a:p><a:r><a:t>零信任网关延迟目标 P99_LATENCY_12MS。</a:t></a:r></a:p></p:txBody></p:sp>"
+                "</p:spTree></p:cSld></p:sld>"
+            ),
+        )
+        zf.writestr(
+            "ppt/notesSlides/notesSlide1.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody>"
+                "<a:p><a:r><a:t>备注：需复核华南节点冗余。</a:t></a:r></a:p>"
+                "</p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+            ),
+        )
+
+    # 2. 构造 .xlsx（多 Sheet）
+    xlsx_buf = BytesIO()
+    with zipfile.ZipFile(xlsx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="预算汇总" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ),
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                "</Relationships>"
+            ),
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<si><t>子项</t></si><si><t>额度</t></si><si><t>XLSX_BUDGET_TOKEN_998</t></si><si><t>320万元</t></si>"
+                "</sst>"
+            ),
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<sheetData>"
+                '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+                '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>'
+                "</sheetData></worksheet>"
+            ),
+        )
+
+    # 3. 构造 .html（含 script 噪音与表格）
+    html_bytes = (
+        "<html><head><style>.x{color:red}</style><script>var SECRET_NOISE_999=1;</script></head>"
+        "<body><h1>HTML 规范手册</h1><h2>接口限流要求</h2>"
+        "<table><tr><th>指标</th><th>阈值</th></tr><tr><td>HTML_LIMIT_KEY</td><td>500QPS</td></tr></table>"
+        "</body></html>"
+    ).encode("utf-8")
+
+    # 4. 构造超过 70,000 字的长 Markdown（验证突破原 6 万字截断）
+    long_md = (
+        "# 超长技术规范\n\n## 第一章 总则\n"
+        + ("常规说明段落内容，用于构造超过六万字的超长知识库入库测试文档。\n" * 2300)
+        + "\n## 第九章 尾部核心参数\n最终核定指标：TAIL_PARAM_OVER_60K_OK=8848。\n"
+    ).encode("utf-8")
+    assert len(long_md.decode("utf-8")) > 70_000
+
+    # 5. 构造纯图像扫描 PDF
+    img_doc = pymupdf.open()
+    pg = img_doc.new_page(width=300, height=200)
+    pg.insert_text((20, 60), "KB SCANNED PDF", fontsize=14)
+    png_bytes = pg.get_pixmap(dpi=100).tobytes("png")
+    img_doc.close()
+
+    scanned_pdf = pymupdf.open()
+    sp = scanned_pdf.new_page(width=300, height=200)
+    sp.insert_image(pymupdf.Rect(0, 0, 300, 200), stream=png_bytes)
+    scanned_pdf_bytes = scanned_pdf.tobytes()
+    scanned_pdf.close()
+
+    async def _mock_vision_ocr(_model_cfg, page_no: int, _png: bytes) -> str:
+        return f"## 扫描批复第{page_no}页\n关键核准文号：KB_OCR_CODE_7788。"
+
+    async def _mock_resolve_vision(_db, preferred_model_cfg=None):
+        return preferred_model_cfg or {"model_uid": "mdl_mock_v", "provider_uid": "prv_mock", "model_code": "mock-vision", "supports_vision": True}
+
+    monkeypatch.setattr(document_indexer, "_default_vision_ocr_page", _mock_vision_ocr)
+    monkeypatch.setattr(document_indexer, "_resolve_vision_model_cfg", _mock_resolve_vision)
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        kb_uid: str | None = None
+        att_uids: list[str] = []
+        try:
+            kb_resp = client.post(
+                "/api/v1/knowledge-bases",
+                headers=headers,
+                json={
+                    "code": f"kb_mf_{suffix}",
+                    "name": f"多格式长文档知识库 {suffix}",
+                    "description": "测试 PPTX/XLSX/HTML/超长文档与 OCR 入库",
+                    "default_retrieval_mode": "keyword",
+                },
+            )
+            assert kb_resp.status_code == 201, kb_resp.text
+            kb_uid = kb_resp.json()["data"]["kb_uid"]
+
+            # 上传 PPTX / XLSX / HTML / 超长 MD
+            for fname, content, mime in (
+                ("arch.pptx", pptx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+                ("budget.xlsx", xlsx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                ("manual.html", html_bytes, "text/html"),
+                ("long_spec.md", long_md, "text/markdown"),
+            ):
+                up = client.post(
+                    f"/api/v1/knowledge-bases/{kb_uid}/documents",
+                    headers=headers,
+                    files={"file": (fname, content, mime)},
+                )
+                assert up.status_code == 201, f"{fname} upload failed: {up.text}"
+                if fname == "long_spec.md":
+                    assert up.json()["data"]["char_count"] > 70_000
+
+            # 分别检索命中四类文档内容，并验证 HTML 中 script 噪音已被过滤
+            for q_text in ("P99_LATENCY_12MS", "XLSX_BUDGET_TOKEN_998", "HTML_LIMIT_KEY", "TAIL_PARAM_OVER_60K_OK"):
+                ret = client.post(
+                    f"/api/v1/knowledge-bases/{kb_uid}/retrieve",
+                    headers=headers,
+                    json={"query": q_text, "top_k": 3, "retrieval_mode": "keyword"},
+                )
+                assert ret.status_code == 200, ret.text
+                hits = ret.json()["data"]["hits"]
+                assert any(q_text in h["content_text"] for h in hits), f"missing hit for {q_text}: {hits}"
+
+            noise_ret = client.post(
+                f"/api/v1/knowledge-bases/{kb_uid}/retrieve",
+                headers=headers,
+                json={"query": "SECRET_NOISE_999", "top_k": 3, "retrieval_mode": "keyword"},
+            ).json()["data"]["hits"]
+            assert not any("SECRET_NOISE_999" in h["content_text"] for h in noise_ret)
+
+            # 扫描件 PDF：未开 OCR 报错提示 -> 开启 OCR 成功入库并可检索
+            bad_scan = client.post(
+                f"/api/v1/knowledge-bases/{kb_uid}/documents",
+                headers=headers,
+                files={"file": ("scan.pdf", scanned_pdf_bytes, "application/pdf")},
+                data={"enable_ocr": "false"},
+            )
+            assert bad_scan.status_code == 400
+            assert "OCR" in bad_scan.text
+
+            ok_scan = client.post(
+                f"/api/v1/knowledge-bases/{kb_uid}/documents",
+                headers=headers,
+                files={"file": ("scan.pdf", scanned_pdf_bytes, "application/pdf")},
+                data={"enable_ocr": "true"},
+            )
+            assert ok_scan.status_code == 201, ok_scan.text
+            assert ok_scan.json()["data"]["ocr_pages_count"] == 1
+            ocr_hits = client.post(
+                f"/api/v1/knowledge-bases/{kb_uid}/retrieve",
+                headers=headers,
+                json={"query": "KB_OCR_CODE_7788", "top_k": 3, "retrieval_mode": "keyword"},
+            ).json()["data"]["hits"]
+            assert any("KB_OCR_CODE_7788" in h["content_text"] for h in ocr_hits)
+
+            # 对话附件同样支持直接上传 PPTX 与 XLSX 并生成目录索引
+            for fname, content, mime in (
+                ("chat_deck.pptx", pptx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+                ("chat_sheet.xlsx", xlsx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            ):
+                att_up = client.post(
+                    "/api/v1/attachments",
+                    headers=headers,
+                    files={"file": (fname, content, mime)},
+                )
+                assert att_up.status_code == 201, att_up.text
+                att_meta = att_up.json()["data"]
+                att_uids.append(att_meta["attachment_uid"])
+                assert att_meta["parse_status"] == "parsed"
+                assert att_meta["section_count"] >= 1
+        finally:
+            for uid in att_uids:
+                client.delete(f"/api/v1/attachments/{uid}", headers=headers)
+            if kb_uid:
+                client.delete(f"/api/v1/knowledge-bases/{kb_uid}", headers=headers)

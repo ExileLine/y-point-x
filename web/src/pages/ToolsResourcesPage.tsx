@@ -582,6 +582,95 @@ export default function ToolsResourcesPage() {
           <Tabs
             items={[
               {
+                key: "tools",
+                label: `Tools (${toolsTotal})`,
+                children: (
+                  <Table<ToolRow>
+                    rowKey="tool_uid"
+                    loading={loading}
+                    dataSource={tools}
+                    pagination={
+                      toolsTotal > toolsPageSize
+                        ? {
+                            current: toolsPage,
+                            pageSize: toolsPageSize,
+                            total: toolsTotal,
+                            showSizeChanger: true,
+                            showTotal: (t) => `共 ${t} 个`,
+                            onChange: (p, ps) => {
+                              setToolsPage(ps !== toolsPageSize ? 1 : p);
+                              setToolsPageSize(ps);
+                            },
+                          }
+                        : false
+                    }
+                    columns={[
+                      {
+                        title: "名称",
+                        dataIndex: "name",
+                        render: (_v, r) => (
+                          <div>
+                            <Space size={6} wrap>
+                              <span style={{ fontWeight: 500 }}>{r.name}</span>
+                              {renderExecTypeTag(r.execution_type, r.is_builtin)}
+                              {!r.is_builtin ? (
+                                r.allow_auto_match ? (
+                                  <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                                    自动匹配
+                                  </Tag>
+                                ) : (
+                                  <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
+                                )
+                              ) : null}
+                              {r.default_requires_approval ? (
+                                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                                  需审批
+                                </Tag>
+                              ) : null}
+                            </Space>
+                            <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                              {r.code}
+                              {r.tags_json?.length ? ` · ${r.tags_json.join(", ")}` : ""}
+                            </div>
+                          </div>
+                        ),
+                      },
+                      { title: "用途说明", dataIndex: "description" },
+                      { title: "风险等级", dataIndex: "risk_level", width: 130, render: (v: string) => <Tag>{v}</Tag> },
+                      {
+                        title: "状态",
+                        dataIndex: "is_enabled",
+                        width: 90,
+                        render: (v: boolean) => <StatusBadge value={v ? "active" : "disabled"} />,
+                      },
+                      {
+                        title: "操作",
+                        key: "actions",
+                        width: 220,
+                        render: (_v, r) =>
+                          r.is_builtin ? (
+                            <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>系统内置</span>
+                          ) : (
+                            <Space size={6} wrap>
+                              <Button size="small" icon={<Play size={13} />} onClick={() => openTestToolModal(r)}>
+                                试运行
+                              </Button>
+                              <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditToolModal(r)}>
+                                编辑
+                              </Button>
+                              <Popconfirm title={`确定删除工具「${r.name}」吗？`} onConfirm={() => handleDeleteTool(r.tool_uid)}>
+                                <Button size="small" danger icon={<Trash2 size={13} />}>
+                                  删除
+                                </Button>
+                              </Popconfirm>
+                            </Space>
+                          ),
+                      },
+                    ]}
+                  />
+                ),
+              },
+              {
                 key: "mcp",
                 label: `MCP Servers (${mcpsTotal})`,
                 children: (
@@ -681,95 +770,6 @@ export default function ToolsResourcesPage() {
                             </Popconfirm>
                           </Space>
                         ),
-                      },
-                    ]}
-                  />
-                ),
-              },
-              {
-                key: "tools",
-                label: `Tools (${toolsTotal})`,
-                children: (
-                  <Table<ToolRow>
-                    rowKey="tool_uid"
-                    loading={loading}
-                    dataSource={tools}
-                    pagination={
-                      toolsTotal > toolsPageSize
-                        ? {
-                            current: toolsPage,
-                            pageSize: toolsPageSize,
-                            total: toolsTotal,
-                            showSizeChanger: true,
-                            showTotal: (t) => `共 ${t} 个`,
-                            onChange: (p, ps) => {
-                              setToolsPage(ps !== toolsPageSize ? 1 : p);
-                              setToolsPageSize(ps);
-                            },
-                          }
-                        : false
-                    }
-                    columns={[
-                      {
-                        title: "名称",
-                        dataIndex: "name",
-                        render: (_v, r) => (
-                          <div>
-                            <Space size={6} wrap>
-                              <span style={{ fontWeight: 500 }}>{r.name}</span>
-                              {renderExecTypeTag(r.execution_type, r.is_builtin)}
-                              {!r.is_builtin ? (
-                                r.allow_auto_match ? (
-                                  <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
-                                    自动匹配
-                                  </Tag>
-                                ) : (
-                                  <Tag style={{ marginInlineEnd: 0 }}>仅手动</Tag>
-                                )
-                              ) : null}
-                              {r.default_requires_approval ? (
-                                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
-                                  需审批
-                                </Tag>
-                              ) : null}
-                            </Space>
-                            <div className="yp-mono" style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
-                              {r.code}
-                              {r.tags_json?.length ? ` · ${r.tags_json.join(", ")}` : ""}
-                            </div>
-                          </div>
-                        ),
-                      },
-                      { title: "用途说明", dataIndex: "description" },
-                      { title: "风险等级", dataIndex: "risk_level", width: 130, render: (v: string) => <Tag>{v}</Tag> },
-                      {
-                        title: "状态",
-                        dataIndex: "is_enabled",
-                        width: 90,
-                        render: (v: boolean) => <StatusBadge value={v ? "active" : "disabled"} />,
-                      },
-                      {
-                        title: "操作",
-                        key: "actions",
-                        width: 220,
-                        render: (_v, r) =>
-                          r.is_builtin ? (
-                            <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>系统内置</span>
-                          ) : (
-                            <Space size={6} wrap>
-                              <Button size="small" icon={<Play size={13} />} onClick={() => openTestToolModal(r)}>
-                                试运行
-                              </Button>
-                              <Button size="small" icon={<Pencil size={13} />} onClick={() => openEditToolModal(r)}>
-                                编辑
-                              </Button>
-                              <Popconfirm title={`确定删除工具「${r.name}」吗？`} onConfirm={() => handleDeleteTool(r.tool_uid)}>
-                                <Button size="small" danger icon={<Trash2 size={13} />}>
-                                  删除
-                                </Button>
-                              </Popconfirm>
-                            </Space>
-                          ),
                       },
                     ]}
                   />
