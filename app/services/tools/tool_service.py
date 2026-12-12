@@ -21,6 +21,7 @@ from app.models.base import shanghai_now
 from app.models.tools.mcp_server import McpServer
 from app.models.tools.tool_definition import ToolDefinition
 from app.runtime.harness.external_toolsets import probe_and_sync_mcp_server
+from app.runtime.harness.sandbox_governance import validate_sandbox_image
 from app.runtime.harness.script_executor import execute_script_tool
 from app.schemas.tools.tool import (
     McpServerCreateIn,
@@ -108,6 +109,11 @@ async def create_tool(db: AsyncSession, payload: ToolCreateIn, owner_id: int) ->
     if dup:
         raise CustomException(status_code=400, detail=f"工具编码 {payload.code} 已存在", custom_code=10003)
 
+    exec_cfg = payload.execution_config_json if isinstance(payload.execution_config_json, dict) else {}
+    raw_img = str(exec_cfg.get("sandbox_image") or "").strip()
+    if raw_img:
+        validate_sandbox_image(raw_img)
+
     item = ToolDefinition(
         tool_uid=f"tol_{shortuuid.uuid()[:16]}",
         code=payload.code.strip(),
@@ -139,7 +145,13 @@ async def update_tool(db: AsyncSession, tool_uid: str, payload: ToolUpdateIn) ->
     if not item:
         raise CustomException(status_code=404, detail="工具不存在", custom_code=10002)
 
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    if isinstance(updates.get("execution_config_json"), dict):
+        raw_img = str(updates["execution_config_json"].get("sandbox_image") or "").strip()
+        if raw_img:
+            validate_sandbox_image(raw_img)
+
+    for key, value in updates.items():
         setattr(item, key, value.value if hasattr(value, "value") else value)
 
     await db.commit()
@@ -159,7 +171,13 @@ async def delete_tool(db: AsyncSession, tool_uid: str) -> None:
     await db.commit()
 
 
-async def test_custom_tool(db: AsyncSession, tool_uid: str, payload: ToolTestRunIn) -> dict[str, Any]:
+async def test_custom_tool(
+    db: AsyncSession,
+    tool_uid: str,
+    payload: ToolTestRunIn,
+    *,
+    owner_id: int | None = None,
+) -> dict[str, Any]:
     """在线试运行自定义工具（支持 Python 脚本、Shell 脚本与 HTTP Webhook）。"""
     item = (await db.execute(select(ToolDefinition).where(ToolDefinition.tool_uid == tool_uid, ToolDefinition.is_deleted == 0))).scalars().first()
     if not item:
@@ -179,6 +197,9 @@ async def test_custom_tool(db: AsyncSession, tool_uid: str, payload: ToolTestRun
             allowed_env=allowed_env,
             sandbox_mode=sandbox_mode,
             sandbox_image=sandbox_image,
+            owner_id=owner_id,
+            source_type="tool_test",
+            target_name=item.code,
         )
         out = res.to_dict()
         out["tool_uid"] = item.tool_uid

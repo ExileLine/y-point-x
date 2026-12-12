@@ -3,13 +3,15 @@
 # @Author  : yangyuexiong
 # @File    : config.py
 
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 from urllib.parse import quote
 
 from loguru import logger
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.enums import Environment
@@ -146,10 +148,42 @@ class BaseConfig(BaseSettings):
     OPENSANDBOX_USE_SERVER_PROXY: bool = False
     OPENSANDBOX_TIMEOUT_SECONDS: int = 120
 
+    # 沙箱治理配置（并发限流、镜像白名单、单用户配额与硬超时上限）
+    SANDBOX_MAX_CONCURRENCY: int = 4
+    SANDBOX_ACQUIRE_TIMEOUT_SECONDS: int = 15
+    SANDBOX_MAX_TIMEOUT_SECONDS: int = 120
+    SANDBOX_MAX_SCRIPT_BYTES: int = 128_000
+    SANDBOX_ALLOWED_IMAGES: List[str] = [
+        "python:3.12-slim",
+        "python:3.12-alpine",
+        "python:3.11-slim",
+        "alpine:3.20",
+    ]
+    SANDBOX_RATE_LIMIT_PER_MINUTE: int = 30
+    SANDBOX_DAILY_QUOTA_PER_USER: int = 500
+    SANDBOX_ALLOW_FALLBACK_TO_SUBPROCESS: bool = False
+
     # 大附件与长文档解析/OCR 配置
     ATTACHMENT_MAX_FILE_MB: int = 50
     ATTACHMENT_MAX_FULL_CHARS: int = 500_000
     ATTACHMENT_OCR_ENABLED: bool = True
+
+    @field_validator("SANDBOX_ALLOWED_IMAGES", mode="before")
+    @classmethod
+    def _parse_sandbox_allowed_images(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        return [str(x).strip() for x in parsed if str(x).strip()]
+                except Exception:
+                    pass
+            return [item.strip() for item in raw.split(",") if item.strip()]
+        return value
 
     @property
     def ENV_NAME(self) -> str:

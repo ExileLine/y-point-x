@@ -912,3 +912,86 @@ export async function fetchArtifactBlob(artifactUid: string): Promise<{ blob: Bl
 export async function fetchSkillFileBlob(skillUid: string, relPath: string): Promise<{ blob: Blob; contentType: string }> {
   return fetchAuthenticatedBlob(`/api/v1/skills/${skillUid}/files/download?path=${encodeURIComponent(relPath)}`);
 }
+
+export interface SandboxGovernanceStatus {
+  sandbox_mode: string;
+  default_image: string;
+  allowed_images: string[];
+  active_concurrency: number;
+  max_concurrency: number;
+  acquire_timeout_seconds: number;
+  max_timeout_seconds: number;
+  max_script_bytes: number;
+  rate_limit_per_minute: number;
+  daily_quota_per_user: number;
+  opensandbox_domain: string;
+  opensandbox_health: {
+    configured: boolean;
+    reachable: boolean;
+    status_code: number | null;
+    latency_ms: number | null;
+    error: string | null;
+  };
+  metrics_24h: {
+    total: number;
+    ok: number;
+    failed: number;
+    timed_out: number;
+    rejected: number;
+    success_rate: number;
+    avg_duration_ms: number;
+  };
+}
+
+export interface SandboxAuditItem {
+  audit_uid: string;
+  owner_id: number | null;
+  source_type: string;
+  target_name: string;
+  script_path: string | null;
+  sandbox_mode: string;
+  sandbox_image: string | null;
+  state: "ok" | "failed" | "timed_out" | "rejected" | string;
+  exit_code: number | null;
+  duration_ms: number;
+  reject_reason: string | null;
+  error_message: string | null;
+  create_time: string | null;
+}
+
+export interface SandboxWarmupResult {
+  ok: boolean;
+  image: string;
+  sandbox_mode: string;
+  duration_ms: number;
+  stdout: string;
+  stderr: string;
+  error_message: string | null;
+}
+
+export async function fetchSandboxStatus(): Promise<SandboxGovernanceStatus> {
+  return request<SandboxGovernanceStatus>("/api/v1/tools/sandbox/status");
+}
+
+export async function warmupSandboxImage(image?: string): Promise<SandboxWarmupResult> {
+  return request<SandboxWarmupResult>("/api/v1/tools/sandbox/warmup", {
+    method: "POST",
+    body: JSON.stringify({ image: image || null }),
+  });
+}
+
+export async function fetchSandboxAudits(params: {
+  state?: string;
+  source_type?: string;
+  q?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<PaginatedResult<SandboxAuditItem>> {
+  const qs = new URLSearchParams();
+  if (params.state) qs.set("state", params.state);
+  if (params.source_type) qs.set("source_type", params.source_type);
+  if (params.q) qs.set("q", params.q);
+  qs.set("page", String(params.page || 1));
+  qs.set("page_size", String(params.page_size || 20));
+  return request<PaginatedResult<SandboxAuditItem>>(`/api/v1/tools/sandbox/audits?${qs.toString()}`);
+}

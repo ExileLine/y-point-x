@@ -1,5 +1,6 @@
 import {
   App as AntdApp,
+  AutoComplete,
   Button,
   Form,
   Input,
@@ -17,7 +18,13 @@ import {
 import { Pencil, Play, Plus, RefreshCw, Trash2, Upload, Wrench } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 
-import { ApiError, request, type PaginatedResult, type ToolTestRunResult } from "../api";
+import {
+  ApiError,
+  fetchSandboxStatus,
+  request,
+  type PaginatedResult,
+  type ToolTestRunResult,
+} from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 
 interface ToolRow {
@@ -154,6 +161,19 @@ export default function ToolsResourcesPage() {
   const [inspectMcpTools, setInspectMcpTools] = useState<McpRow | null>(null);
   const [mcpForm] = Form.useForm();
   const watchedTransport = Form.useWatch("transport_type", mcpForm) as string | undefined;
+  const [allowedSandboxImages, setAllowedSandboxImages] = useState<string[]>(["python:3.12-slim"]);
+
+  useEffect(() => {
+    void fetchSandboxStatus()
+      .then((st) => {
+        if (st.allowed_images?.length) {
+          setAllowedSandboxImages(st.allowed_images);
+        }
+      })
+      .catch(() => {
+        // 忽略白名单提示加载失败
+      });
+  }, []);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -972,8 +992,16 @@ export default function ToolsResourcesPage() {
                     />
                   </Form.Item>
                   {watchedSandboxMode === "opensandbox" ? (
-                    <Form.Item label="容器镜像（可选）" name="sandbox_image" style={{ flex: 1 }}>
-                      <Input placeholder="留空使用默认 python:3.12-slim" />
+                    <Form.Item
+                      label="容器镜像（白名单内，可选）"
+                      name="sandbox_image"
+                      style={{ flex: 1 }}
+                      extra="仅允许使用管理员配置的白名单镜像，留空使用默认镜像。"
+                    >
+                      <AutoComplete
+                        placeholder="留空使用默认 python:3.12-slim"
+                        options={allowedSandboxImages.map((img) => ({ value: img }))}
+                      />
                     </Form.Item>
                   ) : null}
                 </Space>

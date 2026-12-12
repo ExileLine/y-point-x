@@ -27,6 +27,7 @@ from app.models.skills.skill_definition import SkillDefinition
 from app.models.tools.agent_mcp_binding import AgentMcpBinding
 from app.models.tools.agent_tool_binding import AgentToolBinding
 from app.models.tools.mcp_server import McpServer
+from app.models.tools.sandbox_audit import SandboxAudit
 from app.models.tools.tool_definition import ToolDefinition
 
 __all__ = [
@@ -52,6 +53,7 @@ __all__ = [
     "RunInterrupt",
     "RunPlanTask",
     "RunToolInvocation",
+    "SandboxAudit",
     "SessionMessage",
     "SkillDefinition",
     "ToolDefinition",

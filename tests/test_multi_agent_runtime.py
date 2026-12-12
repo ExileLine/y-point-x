@@ -4822,3 +4822,165 @@ def test_long_document_outline_search_and_scanned_pdf_ocr(monkeypatch):
                 client.delete(f"/api/v1/sessions/{sess_uid}", headers=headers)
             if agent_uid:
                 client.delete(f"/api/v1/agents/{agent_uid}", headers=headers)
+
+
+def test_sandbox_governance_concurrency_whitelist_quota_and_audit(monkeypatch):
+    """验证沙箱治理：镜像白名单拦截、并发槽位排队背压、单用户分钟配额限流、预热与审计持久化查询。"""
+    from types import SimpleNamespace
+    import uuid
+
+    from app.api.v1 import tools as tools_api
+    from app.core.config import get_config
+    from app.core.enums import ToolExecutionType
+    from app.runtime.harness import sandbox_governance
+    from app.runtime.harness.script_executor import execute_script_tool
+
+    conf = get_config()
+    suffix = uuid.uuid4().hex[:6]
+    sandbox_governance.reset_governance_state_for_tests()
+
+    try:
+        # 1. 非白名单镜像在执行前直接拦截并记入审计
+        rej_img = asyncio.run(
+            execute_script_tool(
+                execution_type=ToolExecutionType.PYTHON_SCRIPT,
+                script_content="print('hi')",
+                arguments={},
+                sandbox_mode="opensandbox",
+                sandbox_image="evil-registry.invalid/hacker:latest",
+                owner_id=1,
+                source_type="custom_tool",
+                target_name=f"bad_img_{suffix}",
+            )
+        )
+        assert rej_img.ok is False
+        assert rej_img.rejected is True
+        assert rej_img.reject_reason == "image_not_allowed"
+
+        # 2. 并发限流与排队背压（max=1, acquire_timeout=0.3s）
+        monkeypatch.setattr(conf, "SANDBOX_MAX_CONCURRENCY", 1)
+        monkeypatch.setattr(conf, "SANDBOX_ACQUIRE_TIMEOUT_SECONDS", 1)
+        sandbox_governance.reset_governance_state_for_tests()
+
+        async def _run_concurrent():
+            t1 = asyncio.create_task(
+                execute_script_tool(
+                    execution_type=ToolExecutionType.PYTHON_SCRIPT,
+                    script_content="import time; time.sleep(1.5); print('done')",
+                    arguments={},
+                    sandbox_mode="subprocess",
+                    owner_id=None,
+                    source_type="custom_tool",
+                    target_name=f"slow_{suffix}",
+                )
+            )
+            await asyncio.sleep(0.15)
+            t2 = asyncio.create_task(
+                execute_script_tool(
+                    execution_type=ToolExecutionType.PYTHON_SCRIPT,
+                    script_content="print('second')",
+                    arguments={},
+                    sandbox_mode="subprocess",
+                    owner_id=None,
+                    source_type="custom_tool",
+                    target_name=f"blocked_{suffix}",
+                )
+            )
+            return await asyncio.gather(t1, t2)
+
+        r1, r2 = asyncio.run(_run_concurrent())
+        assert r1.ok is True
+        assert r2.ok is False and r2.rejected is True and r2.reject_reason == "concurrency_limited"
+
+        # 3. 单用户每分钟配额限流（limit=2 -> 第 3 次被拦截）
+        monkeypatch.setattr(conf, "SANDBOX_MAX_CONCURRENCY", 4)
+        monkeypatch.setattr(conf, "SANDBOX_RATE_LIMIT_PER_MINUTE", 2)
+        sandbox_governance.reset_governance_state_for_tests()
+        test_owner = 900_000 + int(suffix[:3], 16)
+        q_results = []
+        for idx in range(3):
+            q_results.append(
+                asyncio.run(
+                    execute_script_tool(
+                        execution_type=ToolExecutionType.PYTHON_SCRIPT,
+                        script_content=f"print({idx})",
+                        arguments={},
+                        sandbox_mode="subprocess",
+                        owner_id=test_owner,
+                        source_type="custom_tool",
+                        target_name=f"quota_{suffix}",
+                    )
+                )
+            )
+        assert q_results[0].ok is True
+        assert q_results[1].ok is True
+        assert q_results[2].ok is False and q_results[2].rejected is True and q_results[2].reject_reason == "rate_limited"
+
+        # 4. REST 接口校验：保存非白名单镜像被 400 拒绝、status / warmup / audits 均正常
+        monkeypatch.setattr(conf, "SANDBOX_RATE_LIMIT_PER_MINUTE", 30)
+        sandbox_governance.reset_governance_state_for_tests()
+
+        async def _fake_warmup_exec(**kwargs):
+            return await execute_script_tool(
+                execution_type=kwargs["execution_type"],
+                script_content=kwargs["script_content"],
+                arguments={},
+                sandbox_mode="subprocess",
+                owner_id=kwargs.get("owner_id"),
+                source_type="warmup",
+                target_name=kwargs.get("target_name", "python:3.12-slim"),
+                bypass_quota=True,
+            )
+
+        monkeypatch.setattr(tools_api, "execute_script_tool", _fake_warmup_exec)
+
+        async def _fake_probe():
+            return {"configured": True, "reachable": True, "status_code": 200, "latency_ms": 5, "error": None}
+
+        monkeypatch.setattr(sandbox_governance, "probe_opensandbox_health", _fake_probe)
+
+        with TestClient(create_app()) as client:
+            headers = _login_headers(client)
+            bad_tool = client.post(
+                "/api/v1/tools",
+                headers=headers,
+                json={
+                    "code": f"evil_sbx_{suffix}",
+                    "name": "非法镜像测试工具",
+                    "description": "测试白名单校验",
+                    "source_type": "custom_tool",
+                    "execution_type": "python_script",
+                    "execution_config_json": {
+                        "script_content": "print(1)",
+                        "sandbox_mode": "opensandbox",
+                        "sandbox_image": "evil-registry.invalid/bad:1.0",
+                    },
+                },
+            )
+            assert bad_tool.status_code == 400
+            assert "白名单" in bad_tool.text
+
+            st_resp = client.get("/api/v1/tools/sandbox/status", headers=headers)
+            assert st_resp.status_code == 200, st_resp.text
+            st_data = st_resp.json()["data"]
+            assert "python:3.12-slim" in st_data["allowed_images"]
+            assert st_data["opensandbox_health"]["reachable"] is True
+            assert st_data["metrics_24h"]["rejected"] >= 3
+
+            wu_resp = client.post("/api/v1/tools/sandbox/warmup", headers=headers, json={"image": "python:3.12-slim"})
+            assert wu_resp.status_code == 200, wu_resp.text
+            wu_data = wu_resp.json()["data"]
+            assert wu_data["ok"] is True
+            assert "ready" in wu_data["stdout"]
+
+            aud_resp = client.get(f"/api/v1/tools/sandbox/audits?state=rejected&q={suffix}&page=1&page_size=20", headers=headers)
+            assert aud_resp.status_code == 200, aud_resp.text
+            aud_items = aud_resp.json()["data"]["items"]
+            reasons = {item["reject_reason"] for item in aud_items}
+            assert {"image_not_allowed", "concurrency_limited", "rate_limited"}.issubset(reasons)
+
+            wu_aud = client.get("/api/v1/tools/sandbox/audits?source_type=warmup&page=1&page_size=5", headers=headers).json()["data"]["items"]
+            assert any(item["target_name"] == "python:3.12-slim" and item["state"] == "ok" for item in wu_aud)
+    finally:
+        sandbox_governance.reset_governance_state_for_tests()
+        assert SimpleNamespace(ok=True).ok is True

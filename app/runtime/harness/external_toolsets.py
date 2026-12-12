@@ -317,6 +317,8 @@ def build_custom_http_toolset(
                         allowed_env=_allowed_env,
                         sandbox_mode=_sandbox_mode,
                         sandbox_image=_sandbox_image,
+                        source_type="custom_tool",
+                        target_name=_tool_code,
                     )
                     if res.ok:
                         out = res.stdout
@@ -576,6 +578,8 @@ def build_skill_scripts_toolset(
             timeout_seconds=60,
             skill_dir=pkg_dir,
             script_rel_path=clean_path,
+            source_type="skill_script",
+            target_name=spec["code"],
         )
         return json.dumps(
             {

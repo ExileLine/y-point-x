@@ -20,6 +20,14 @@ from loguru import logger
 
 from app.core.config import get_config
 from app.core.enums import ToolExecutionType
+from app.runtime.harness.sandbox_governance import (
+    SandboxConcurrencyError,
+    check_and_consume_quota,
+    is_sandbox_image_allowed,
+    record_sandbox_audit,
+    sandbox_slot_manager,
+    validate_script_payload,
+)
 
 _MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB stdout/stderr cap
 _MAX_FSIZE_BYTES = 10 * 1024 * 1024  # 10 MB max single file write
@@ -53,6 +61,8 @@ class ScriptExecResult:
     sandbox_mode: str = "subprocess"
     error_message: str | None = None
     truncated: bool = False
+    rejected: bool = False
+    reject_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -487,28 +497,105 @@ async def execute_script_tool(
     sandbox_factory: Callable[..., Any] | None = None,
     skill_dir: Path | None = None,
     script_rel_path: str | None = None,
+    owner_id: int | None = None,
+    source_type: str = "custom_tool",
+    target_name: str = "",
+    bypass_quota: bool = False,
+    record_audit: bool = True,
 ) -> ScriptExecResult:
-    """按配置分发脚本执行到 subprocess 进程隔离或 OpenSandbox 容器沙箱。"""
+    """按配置与治理策略分发脚本执行到 subprocess 进程隔离或 OpenSandbox 容器沙箱。"""
     conf = get_config()
     effective_mode = (sandbox_mode or conf.SCRIPT_SANDBOX_MODE or "subprocess").strip().lower()
-    if effective_mode == "opensandbox":
-        return await _OPENSANDBOX_EXECUTOR.execute(
-            execution_type=execution_type,
-            script_content=script_content,
-            arguments=arguments,
-            timeout_seconds=timeout_seconds,
-            allowed_env=allowed_env,
-            sandbox_image=sandbox_image,
-            sandbox_factory=sandbox_factory,
-            skill_dir=skill_dir,
-            script_rel_path=script_rel_path,
-        )
-    return await _SUBPROCESS_EXECUTOR.execute(
-        execution_type=execution_type,
-        script_content=script_content,
-        arguments=arguments,
-        timeout_seconds=timeout_seconds,
-        allowed_env=allowed_env,
-        skill_dir=skill_dir,
-        script_rel_path=script_rel_path,
+    effective_image = (
+        (sandbox_image or conf.OPENSANDBOX_DEFAULT_IMAGE or "python:3.12-slim").strip()
+        if effective_mode == "opensandbox"
+        else None
     )
+
+    async def _reject(reason_code: str, msg: str) -> ScriptExecResult:
+        res = ScriptExecResult(
+            ok=False,
+            exit_code=None,
+            stdout="",
+            stderr="",
+            duration_ms=0,
+            sandbox_mode=effective_mode,
+            error_message=msg,
+            rejected=True,
+            reject_reason=reason_code,
+        )
+        if record_audit:
+            await record_sandbox_audit(
+                owner_id=owner_id,
+                source_type=source_type,
+                target_name=target_name,
+                script_path=script_rel_path,
+                sandbox_mode=effective_mode,
+                sandbox_image=effective_image,
+                state="rejected",
+                exit_code=None,
+                duration_ms=0,
+                reject_reason=reason_code,
+                error_message=msg,
+            )
+        return res
+
+    # 1. 脚本内容体积与超时硬上限校验
+    valid_payload, payload_err, eff_timeout = validate_script_payload(script_content, timeout_seconds)
+    if not valid_payload:
+        return await _reject("invalid_script_payload", payload_err or "脚本载荷校验失败")
+
+    # 2. OpenSandbox 镜像白名单校验
+    if effective_mode == "opensandbox" and effective_image and not is_sandbox_image_allowed(effective_image):
+        return await _reject("image_not_allowed", f"容器镜像「{effective_image}」不在沙箱白名单内，已拦截执行")
+
+    # 3. 单用户时间窗配额限流
+    if not bypass_quota:
+        quota_ok, quota_err = await check_and_consume_quota(owner_id)
+        if not quota_ok:
+            return await _reject("rate_limited", quota_err or "脚本执行触发配额限流")
+
+    # 4. 并发槽位获取与背压排队保护
+    try:
+        async with sandbox_slot_manager.acquire():
+            if effective_mode == "opensandbox":
+                res = await _OPENSANDBOX_EXECUTOR.execute(
+                    execution_type=execution_type,
+                    script_content=script_content,
+                    arguments=arguments,
+                    timeout_seconds=eff_timeout,
+                    allowed_env=allowed_env,
+                    sandbox_image=effective_image,
+                    sandbox_factory=sandbox_factory,
+                    skill_dir=skill_dir,
+                    script_rel_path=script_rel_path,
+                )
+            else:
+                res = await _SUBPROCESS_EXECUTOR.execute(
+                    execution_type=execution_type,
+                    script_content=script_content,
+                    arguments=arguments,
+                    timeout_seconds=eff_timeout,
+                    allowed_env=allowed_env,
+                    skill_dir=skill_dir,
+                    script_rel_path=script_rel_path,
+                )
+    except SandboxConcurrencyError as exc:
+        return await _reject("concurrency_limited", str(exc))
+
+    if record_audit:
+        audit_state = "ok" if res.ok else ("timed_out" if res.timed_out else "failed")
+        await record_sandbox_audit(
+            owner_id=owner_id,
+            source_type=source_type,
+            target_name=target_name,
+            script_path=script_rel_path,
+            sandbox_mode=res.sandbox_mode,
+            sandbox_image=effective_image,
+            state=audit_state,
+            exit_code=res.exit_code,
+            duration_ms=res.duration_ms,
+            reject_reason=None,
+            error_message=res.error_message,
+        )
+    return res

@@ -14,6 +14,7 @@ const ToolsResourcesPage = lazy(() => import("./pages/ToolsResourcesPage"));
 const SkillsPage = lazy(() => import("./pages/SkillsPage"));
 const KnowledgeBasesPage = lazy(() => import("./pages/KnowledgeBasesPage"));
 const RunsPage = lazy(() => import("./pages/RunsPage"));
+const SandboxPage = lazy(() => import("./pages/SandboxPage"));
 const ApiKeysPage = lazy(() => import("./pages/ApiKeysPage"));
 
 function RequireAuth({ children }: { children: ReactNode }) {
@@ -54,6 +55,7 @@ export default function App() {
             <Route path="skills" element={<SkillsPage />} />
             <Route path="knowledge-bases" element={<KnowledgeBasesPage />} />
             <Route path="runs" element={<RunsPage />} />
+            <Route path="sandbox" element={<SandboxPage />} />
             <Route path="api-keys" element={<ApiKeysPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/chat" replace />} />

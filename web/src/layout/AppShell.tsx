@@ -12,6 +12,7 @@ import {
   MessageSquare,
   Moon,
   Search,
+  ShieldCheck,
   Sparkles,
   Sun,
   Wrench,
@@ -50,7 +51,10 @@ const NAV_GROUPS: NavGroup[] = [
   },
   {
     label: "开发者",
-    items: [{ to: "/api-keys", label: "API Keys", icon: KeyRound }],
+    items: [
+      { to: "/sandbox", label: "沙箱治理", icon: ShieldCheck },
+      { to: "/api-keys", label: "API Keys", icon: KeyRound },
+    ],
   },
 ];
 

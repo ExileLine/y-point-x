@@ -9,6 +9,7 @@ import {
   Moon,
   Plus,
   Search,
+  ShieldCheck,
   Sparkles,
   Sun,
   Wrench,
@@ -137,6 +138,15 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         keywords: "knowledge base rag 知识库 文档 向量",
         icon: BookOpen,
         action: () => navigate("/knowledge-bases"),
+      },
+      {
+        id: "nav-sandbox",
+        label: "沙箱治理",
+        hint: "/sandbox",
+        group: "页面导航",
+        keywords: "sandbox opensandbox 沙箱 治理 镜像 预热 审计",
+        icon: ShieldCheck,
+        action: () => navigate("/sandbox"),
       },
       {
         id: "nav-api-keys",

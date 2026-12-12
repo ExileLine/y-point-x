@@ -59,6 +59,12 @@ class ToolTestRunIn(BaseModel):
     sandbox_mode: str | None = Field(default=None, max_length=32, description="可选覆盖沙箱模式（subprocess / opensandbox）", examples=["subprocess"])
 
 
+class SandboxWarmupIn(BaseModel):
+    """OpenSandbox 镜像预热请求契约。"""
+
+    image: str | None = Field(default=None, max_length=255, description="待预热的白名单镜像（留空使用默认镜像）", examples=["python:3.12-slim"])
+
+
 class ToolOut(BaseModel):
     """工具定义响应契约。"""
 
