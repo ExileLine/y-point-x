@@ -4569,3 +4569,256 @@ def test_skill_standard_ypoint_contract_and_strict_security(monkeypatch):
                 client.delete(f"/api/v1/agents/{agent_uid}", headers=headers)
             if skill_uid:
                 client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)
+
+
+def test_long_document_outline_search_and_scanned_pdf_ocr(monkeypatch):
+    """验证超长 DOCX 目录索引/分段精读/全文检索、扫描件 PDF 自动检测与视觉 OCR 合并闭环。"""
+    from io import BytesIO
+    import uuid
+
+    from docx import Document
+    import pymupdf  # type: ignore[import-not-found]
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+
+    from app.runtime.engine import pydantic_runner
+    from app.services.agents import agent_service
+    from app.services.attachments import document_indexer
+    from app.services.runs import run_service
+
+    suffix = uuid.uuid4().hex[:6]
+
+    # 1. 构造超过 25,000 字、含多章节与表格的长 DOCX（深处章节包含目标参数）
+    long_doc = Document()
+    long_doc.add_heading("第一章 工程概况", level=1)
+    for i in range(60):
+        long_doc.add_paragraph(f"工程概况正文段落 {i + 1}：本工程为 220kV 变电站新建及主变扩建项目，包含土建与电气安装施工内容。" * 4)
+    long_doc.add_heading("第二章 施工机械与吊装计算", level=1)
+    tbl = long_doc.add_table(rows=2, cols=3)
+    tbl.rows[0].cells[0].text = "设备名称"
+    tbl.rows[0].cells[1].text = "额定起重量"
+    tbl.rows[0].cells[2].text = "安全系数"
+    tbl.rows[1].cells[0].text = "汽车吊 QY50K"
+    tbl.rows[1].cells[1].text = "50t"
+    tbl.rows[1].cells[2].text = "K=1.25"
+    for i in range(50):
+        long_doc.add_paragraph(f"吊装作业安全措施与荷载验算说明 {i + 1}：严格执行起重机支腿垫板与近电安全距离监控要求。" * 4)
+    long_doc.add_heading("第三章 高压近电安全距离核验", level=1)
+    long_doc.add_paragraph("关键核验参数：220kV 临近带电体最小安全距离为 3.0m，机械作业安全系数 K_safe=1.35，接地线截面 35mm2。")
+    docx_buf = BytesIO()
+    long_doc.save(docx_buf)
+
+    # 2. 构造纯图像扫描 PDF（无文本层，含真实 PNG 图像）
+    img_doc = pymupdf.open()
+    img_page = img_doc.new_page(width=300, height=200)
+    img_page.insert_text((20, 60), "SCANNED PAGE", fontsize=16)
+    png_bytes = img_page.get_pixmap(dpi=100).tobytes("png")
+    img_doc.close()
+
+    scanned_pdf = pymupdf.open()
+    sp = scanned_pdf.new_page(width=300, height=200)
+    sp.insert_image(pymupdf.Rect(0, 0, 300, 200), stream=png_bytes)
+    scanned_pdf_bytes = scanned_pdf.tobytes()
+    scanned_pdf.close()
+
+    async def _mock_vision_ocr(_model_cfg, page_no: int, _png: bytes) -> str:
+        return f"## 第{page_no}页扫描件正文\n审定结论：同意 220kV 停电窗口方案，安全系数 1.40。"
+
+    async def _mock_resolve_vision(_db, preferred_model_cfg=None):
+        return preferred_model_cfg or {"model_uid": "mdl_mock_v", "provider_uid": "prv_mock", "model_code": "mock-vision", "supports_vision": True}
+
+    monkeypatch.setattr(document_indexer, "_default_vision_ocr_page", _mock_vision_ocr)
+    monkeypatch.setattr(document_indexer, "_resolve_vision_model_cfg", _mock_resolve_vision)
+
+    observed: dict[str, object] = {}
+    target_state = {"docx_uid": ""}
+
+    def _model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        for msg in messages:
+            for part in getattr(msg, "parts", []) or []:
+                if getattr(part, "part_kind", None) == "tool-return":
+                    observed[str(getattr(part, "tool_name", ""))] = getattr(part, "content", None)
+
+        if "get_attachment_outline" not in observed:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="get_attachment_outline",
+                        args={"attachment_uid": target_state["docx_uid"]},
+                        tool_call_id="c_out_1",
+                    )
+                ]
+            )
+        if "search_attachment" not in observed:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="search_attachment",
+                        args={"attachment_uid": target_state["docx_uid"], "query": "K_safe=1.35"},
+                        tool_call_id="c_src_1",
+                    )
+                ]
+            )
+        if "read_attachment_section" not in observed:
+            hits = json.loads(str(observed["search_attachment"]))["hits"]
+            sec_id = hits[0]["section_id"]
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_attachment_section",
+                        args={"attachment_uid": target_state["docx_uid"], "section_id": sec_id},
+                        tool_call_id="c_sec_1",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="经精读第三章，220kV 最小安全距离 3.0m，K_safe=1.35。")])
+
+    async def _stream_fn(messages: list[ModelMessage], info: AgentInfo):
+        resp = _model_fn(messages, info)
+        for idx, p in enumerate(resp.parts):
+            if isinstance(p, ToolCallPart):
+                yield {idx: DeltaToolCall(name=p.tool_name, json_args=json.dumps(p.args, ensure_ascii=False), tool_call_id=p.tool_call_id)}
+            elif isinstance(p, TextPart):
+                yield p.content
+
+    async def _fake_provider_cfg(_provider_uid: str):
+        return {
+            "provider_code": "mock_real",
+            "provider_type": "openai_compatible",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "api_key": "sk-mock",
+            "timeout_seconds": 30,
+            "max_retries": 0,
+            "extra_headers": {},
+        }
+
+    async def _fake_creds(_provider_uid: str):
+        return "sk-mock", "http://127.0.0.1:9999/v1", "openai_compatible"
+
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_runtime_config", _fake_provider_cfg)
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_credentials", _fake_creds)
+    monkeypatch.setattr(
+        pydantic_runner,
+        "build_pydantic_ai_model",
+        lambda **_kwargs: FunctionModel(_model_fn, stream_function=_stream_fn),
+    )
+
+    real_build_snapshot = agent_service.build_agent_config_snapshot
+
+    async def _snapshot_with_real_model(db, agent_uid, **kwargs):
+        snap = await real_build_snapshot(db, agent_uid, **kwargs)
+        snap["model"]["provider_code"] = "mock_real"
+        snap["model"]["model_code"] = "mock-real-model"
+        return snap
+
+    monkeypatch.setattr(agent_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+    monkeypatch.setattr(run_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        docx_uid: str | None = None
+        pdf_uid: str | None = None
+        agent_uid: str | None = None
+        sess_uid: str | None = None
+        try:
+            models = client.get("/api/v1/llm/models?page=1&page_size=20", headers=headers).json()["data"]["items"]
+            chat_model = next(m for m in models if "chat" in (m.get("capabilities_json") or ["chat"]))
+            ag_resp = client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "code": f"longdoc_ag_{suffix}",
+                    "name": f"长文档审查测试 Agent {suffix}",
+                    "model_uid": chat_model["model_uid"],
+                    "system_prompt": "你是长文档审查助手",
+                },
+            )
+            assert ag_resp.status_code == 201
+            agent_uid = ag_resp.json()["data"]["agent_uid"]
+
+            sess_uid = client.post(
+                "/api/v1/sessions",
+                headers=headers,
+                json={"default_agent_uid": agent_uid, "title": f"长文档与OCR测试 {suffix}"},
+            ).json()["data"]["session_uid"]
+
+            # 上传长 DOCX 并检查目录索引与长文档标记
+            up_docx = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={
+                    "file": (
+                        "220kV施工方案长文档.docx",
+                        docx_buf.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+                data={"session_uid": sess_uid},
+            )
+            assert up_docx.status_code == 201, up_docx.text
+            docx_meta = up_docx.json()["data"]
+            docx_uid = docx_meta["attachment_uid"]
+            target_state["docx_uid"] = docx_uid
+            assert docx_meta["is_long_document"] is True
+            assert docx_meta["extracted_chars"] > 18_000
+            assert docx_meta["section_count"] >= 3
+
+            out_resp = client.get(f"/api/v1/attachments/{docx_uid}/outline", headers=headers).json()["data"]
+            assert any("第三章 高压近电安全距离核验" in s["title"] for s in out_resp["sections"])
+
+            # 上传扫描件 PDF 并验证自动检测 + 视觉 OCR 接口合并
+            up_pdf = client.post(
+                "/api/v1/attachments",
+                headers=headers,
+                files={"file": ("扫描件审批单.pdf", scanned_pdf_bytes, "application/pdf")},
+                data={"session_uid": sess_uid},
+            )
+            assert up_pdf.status_code == 201, up_pdf.text
+            pdf_meta = up_pdf.json()["data"]
+            pdf_uid = pdf_meta["attachment_uid"]
+            assert pdf_meta["parse_status"] == "needs_ocr"
+            assert pdf_meta["is_scanned_pdf"] is True
+            assert pdf_meta["scanned_page_count"] == 1
+
+            ocr_resp = client.post(
+                f"/api/v1/attachments/{pdf_uid}/ocr",
+                headers=headers,
+                json={"start_page": 1, "end_page": 1},
+            )
+            assert ocr_resp.status_code == 200, ocr_resp.text
+            ocr_data = ocr_resp.json()["data"]
+            assert ocr_data["parse_status"] == "ocr_parsed"
+            assert ocr_data["remaining_scanned_pages"] == []
+            assert "安全系数 1.40" in ocr_data["page_texts"]["1"]
+
+            # 端到端对话：模型通过目录 + 搜索 + 分段读取精读 20,000 字后的第三章
+            run_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_ld1", "role": "user", "content": "查一下第三章高压近电安全距离和 K_safe 参数"}],
+                    "forwardedProps": {
+                        "thinking_mode": "disabled",
+                        "attachment_uids": [docx_uid],
+                        "idempotency_key": f"ld_{suffix}",
+                    },
+                },
+            )
+            assert run_resp.status_code == 200
+            out_tool = json.loads(str(observed["get_attachment_outline"]))
+            assert out_tool["ok"] is True and out_tool["section_count"] >= 3
+            search_tool = json.loads(str(observed["search_attachment"]))
+            assert search_tool["ok"] is True and search_tool["total_hits"] >= 1
+            sec_tool = json.loads(str(observed["read_attachment_section"]))
+            assert sec_tool["ok"] is True and "K_safe=1.35" in sec_tool["content"]
+            assert "35mm2" in sec_tool["content"]
+        finally:
+            if docx_uid:
+                client.delete(f"/api/v1/attachments/{docx_uid}", headers=headers)
+            if pdf_uid:
+                client.delete(f"/api/v1/attachments/{pdf_uid}", headers=headers)
+            if sess_uid:
+                client.delete(f"/api/v1/sessions/{sess_uid}", headers=headers)
+            if agent_uid:
+                client.delete(f"/api/v1/agents/{agent_uid}", headers=headers)

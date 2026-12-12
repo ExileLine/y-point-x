@@ -146,6 +146,11 @@ class BaseConfig(BaseSettings):
     OPENSANDBOX_USE_SERVER_PROXY: bool = False
     OPENSANDBOX_TIMEOUT_SECONDS: int = 120
 
+    # 大附件与长文档解析/OCR 配置
+    ATTACHMENT_MAX_FILE_MB: int = 50
+    ATTACHMENT_MAX_FULL_CHARS: int = 500_000
+    ATTACHMENT_OCR_ENABLED: bool = True
+
     @property
     def ENV_NAME(self) -> str:
         """返回当前环境的规范名称。"""

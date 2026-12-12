@@ -116,6 +116,54 @@ export interface UploadedAttachment {
   parse_status: string;
   content_url: string;
   create_time: string | null;
+  page_count?: number;
+  section_count?: number;
+  is_long_document?: boolean;
+  is_scanned_pdf?: boolean;
+  scanned_page_count?: number;
+  ocr_page_count?: number;
+  truncated?: boolean;
+}
+
+export interface AttachmentSectionItem {
+  section_id: string;
+  title: string;
+  level: number;
+  start_char: number;
+  end_char: number;
+  char_count: number;
+  page_start: number | null;
+  page_end: number | null;
+}
+
+export interface AttachmentOutlineResult {
+  attachment_uid: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  parse_status: string;
+  total_chars: number;
+  page_count: number;
+  section_count: number;
+  is_long_document: boolean;
+  is_scanned_pdf: boolean;
+  scanned_pages: number[];
+  ocr_pages: number[];
+  truncated: boolean;
+  sections: AttachmentSectionItem[];
+}
+
+export interface AttachmentOcrResult {
+  ok: boolean;
+  attachment_uid: string;
+  filename: string;
+  processed_pages: number[];
+  remaining_scanned_pages: number[];
+  ocr_pages: number[];
+  parse_status: string;
+  total_chars: number;
+  attachment: UploadedAttachment;
+  outline: AttachmentOutlineResult;
 }
 
 export async function uploadAttachment(file: File, sessionUid?: string | null): Promise<UploadedAttachment> {
@@ -127,6 +175,21 @@ export async function uploadAttachment(file: File, sessionUid?: string | null): 
   return request<UploadedAttachment>("/api/v1/attachments", {
     method: "POST",
     body: form,
+  });
+}
+
+export async function fetchAttachmentOutline(attachmentUid: string): Promise<AttachmentOutlineResult> {
+  return request<AttachmentOutlineResult>(`/api/v1/attachments/${attachmentUid}/outline`);
+}
+
+export async function triggerAttachmentOcr(
+  attachmentUid: string,
+  startPage: number,
+  endPage: number,
+): Promise<AttachmentOcrResult> {
+  return request<AttachmentOcrResult>(`/api/v1/attachments/${attachmentUid}/ocr`, {
+    method: "POST",
+    body: JSON.stringify({ start_page: startPage, end_page: endPage }),
   });
 }
 
@@ -732,7 +795,14 @@ async function triggerAuthenticatedDownload(url: string, fallbackFilename: strin
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const resp = await fetch(url, { headers });
+  const resp = await fetch(url, { headers, credentials: "include" });
+  if (resp.status === 401) {
+    setAuthToken(null);
+    if (window.location.pathname !== "/login") {
+      window.location.href = "/login";
+    }
+    throw new ApiError("登录状态已失效，请重新登录", 401, 401);
+  }
   if (!resp.ok) {
     throw new ApiError(`下载失败（HTTP ${resp.status}）`, resp.status);
   }
@@ -753,6 +823,10 @@ async function triggerAuthenticatedDownload(url: string, fallbackFilename: strin
   a.click();
   a.remove();
   URL.revokeObjectURL(objUrl);
+}
+
+export async function downloadAuthenticatedUrl(url: string, fallbackFilename = "download"): Promise<void> {
+  await triggerAuthenticatedDownload(url, fallbackFilename);
 }
 
 export async function downloadSkillPackageZip(skillUid: string, fallbackFilename: string): Promise<void> {

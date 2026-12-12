@@ -6,6 +6,7 @@ import {
   Drawer,
   Empty,
   Input,
+  InputNumber,
   Modal,
   Popover,
   Progress,
@@ -75,11 +76,15 @@ import {
 import {
   ApiError,
   createClientId,
+  downloadAuthenticatedUrl,
+  fetchAttachmentOutline,
   isEmbeddingModel,
   request,
+  triggerAttachmentOcr,
   uploadAttachment,
   type AgentItem,
   type ArtifactMeta,
+  type AttachmentOutlineResult,
   type KbChunkItem,
   type KbCitationItem,
   type KbSummaryItem,
@@ -423,10 +428,12 @@ function MarkdownWithCitations({
   content,
   citations,
   onOpenCitation,
+  onInternalApiLinkClick,
 }: {
   content: string;
   citations: KbCitationItem[];
   onOpenCitation: (cite: KbCitationItem) => void;
+  onInternalApiLinkClick?: (href: string) => void;
 }) {
   const citeMap = useMemo(() => {
     const map = new Map<number, KbCitationItem>();
@@ -474,6 +481,33 @@ function MarkdownWithCitations({
                     {idx}
                   </button>
                 </Tooltip>
+              );
+            }
+          }
+          if (href && onInternalApiLinkClick) {
+            let internalPath: string | null = null;
+            if (href.startsWith("/api/v1/")) {
+              internalPath = href;
+            } else if (typeof window !== "undefined" && href.startsWith(`${window.location.origin}/api/v1/`)) {
+              internalPath = href.slice(window.location.origin.length);
+            }
+            if (
+              internalPath &&
+              /^\/api\/v1\/(artifacts|attachments|skills)\//i.test(internalPath)
+            ) {
+              const targetPath = internalPath;
+              return (
+                <a
+                  href={targetPath}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onInternalApiLinkClick(targetPath);
+                  }}
+                  {...rest}
+                >
+                  {children}
+                </a>
               );
             }
           }
@@ -1265,6 +1299,12 @@ export default function ChatPage() {
   const [live, setLive] = useState<LiveRunState>(createInitialLiveRunState);
   const [previewArt, setPreviewArt] = useState<ArtifactMeta | null>(null);
   const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [outlineLoading, setOutlineLoading] = useState(false);
+  const [outlineData, setOutlineData] = useState<AttachmentOutlineResult | null>(null);
+  const [ocrStartPage, setOcrStartPage] = useState<number>(1);
+  const [ocrEndPage, setOcrEndPage] = useState<number>(5);
+  const [ocrRunning, setOcrRunning] = useState(false);
   const [previewCitation, setPreviewCitation] = useState<KbCitationItem | null>(null);
   const [previewDocChunks, setPreviewDocChunks] = useState<KbChunkItem[]>([]);
   const [loadingPreviewChunks, setLoadingPreviewChunks] = useState(false);
@@ -2064,6 +2104,79 @@ export default function ChatPage() {
 
   const handleOpenArtifact = (meta: ArtifactMeta) => {
     setPreviewArt(meta);
+  };
+
+  const handleInternalApiLinkClick = useCallback(
+    (rawPath: string) => {
+      const previewMatch = /^\/api\/v1\/artifacts\/([^/?#]+)\/preview/i.exec(rawPath);
+      if (previewMatch) {
+        const uid = decodeURIComponent(previewMatch[1]);
+        const found =
+          (sessionDetail?.artifacts || []).find((a) => a.artifact_uid === uid) ||
+          live.artifacts.find((a) => a.artifact_uid === uid);
+        setPreviewArt(
+          found || {
+            artifact_uid: uid,
+            run_uid: live.runUid || sessionDetail?.last_run_uid || "",
+            name: uid,
+            kind: "file",
+            mime_type: "application/octet-stream",
+            size_bytes: 0,
+            state: "ready",
+          },
+        );
+        return;
+      }
+
+      const artDlMatch = /^\/api\/v1\/artifacts\/([^/?#]+)\/download/i.exec(rawPath);
+      let fallbackName = "download";
+      if (artDlMatch) {
+        const uid = decodeURIComponent(artDlMatch[1]);
+        const found =
+          (sessionDetail?.artifacts || []).find((a) => a.artifact_uid === uid) ||
+          live.artifacts.find((a) => a.artifact_uid === uid);
+        fallbackName = found?.name || `${uid}.bin`;
+      }
+      void downloadAuthenticatedUrl(rawPath, fallbackName).catch((err) => {
+        message.error(err instanceof ApiError ? err.message : "下载文件失败");
+      });
+    },
+    [live.artifacts, live.runUid, message, sessionDetail?.artifacts, sessionDetail?.last_run_uid],
+  );
+
+  const handleOpenAttachmentOutline = async (attachmentUid: string) => {
+    setOutlineOpen(true);
+    setOutlineLoading(true);
+    try {
+      const data = await fetchAttachmentOutline(attachmentUid);
+      setOutlineData(data);
+      const firstScanned = data.scanned_pages?.[0] || 1;
+      const lastCandidate = Math.min(data.page_count || firstScanned, firstScanned + 4);
+      setOcrStartPage(firstScanned);
+      setOcrEndPage(Math.max(firstScanned, lastCandidate));
+    } catch (err) {
+      setOutlineData(null);
+      message.error(err instanceof ApiError ? err.message : "加载文档目录失败");
+    } finally {
+      setOutlineLoading(false);
+    }
+  };
+
+  const handleTriggerAttachmentOcr = async () => {
+    if (!outlineData) return;
+    setOcrRunning(true);
+    try {
+      const res = await triggerAttachmentOcr(outlineData.attachment_uid, ocrStartPage, ocrEndPage);
+      setOutlineData(res.outline);
+      setUploadedAttachments((prev) =>
+        prev.map((a) => (a.attachment_uid === res.attachment_uid ? res.attachment : a)),
+      );
+      message.success(`已完成第 ${res.processed_pages.join(", ")} 页视觉 OCR 识别`);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "OCR 识别失败");
+    } finally {
+      setOcrRunning(false);
+    }
   };
 
   const handleFeedbackSaved = useCallback((messageUid: string, feedback: MessageFeedback | null) => {
@@ -2919,6 +3032,7 @@ export default function ChatPage() {
                             content={msg.content_text || ""}
                             citations={msgCitations}
                             onOpenCitation={openCitationPreview}
+                            onInternalApiLinkClick={handleInternalApiLinkClick}
                           />
                         </div>
                         <CitationsFooter citations={msgCitations} onOpenCitation={openCitationPreview} />
@@ -2994,6 +3108,7 @@ export default function ChatPage() {
                         content={live.contentText}
                         citations={live.citations}
                         onOpenCitation={openCitationPreview}
+                        onInternalApiLinkClick={handleInternalApiLinkClick}
                       />
                     </div>
                   ) : null}
@@ -3215,29 +3330,78 @@ export default function ChatPage() {
           >
             {hasComposerChips ? (
               <div className="yp-composer-chips">
-                {uploadedAttachments.map((att) => (
-                  <span key={att.attachment_uid} className="yp-composer-chip">
-                    {att.kind === "image" ? (
-                      <img
-                        src={att.content_url}
-                        alt={att.filename}
-                        className="yp-composer-thumb"
-                        onClick={() => setPreviewImage({ url: att.content_url, name: att.filename })}
-                      />
-                    ) : (
-                      <Paperclip size={12} />
-                    )}
-                    <span>{att.filename}</span>
-                    <button
-                      type="button"
-                      className="yp-composer-chip-close"
-                      aria-label="移除"
-                      onClick={() => void handleRemoveAttachment(att.attachment_uid)}
-                    >
-                      <X size={12} />
-                    </button>
-                  </span>
-                ))}
+                {uploadedAttachments.map((att) => {
+                  const chars = att.extracted_chars || 0;
+                  const charLabel = chars >= 10_000 ? `${(chars / 10_000).toFixed(1)}万字` : chars > 0 ? `${chars}字` : "";
+                  const isScanned = att.parse_status === "needs_ocr" || att.parse_status === "partial_ocr";
+                  const metaHint =
+                    att.kind === "file"
+                      ? isScanned
+                        ? `扫描件 ${att.scanned_page_count || att.page_count || 0}页`
+                        : att.is_long_document
+                          ? `${charLabel}${att.section_count ? ` · ${att.section_count}章` : ""}`
+                          : charLabel
+                      : "";
+                  return (
+                    <span key={att.attachment_uid} className="yp-composer-chip">
+                      {att.kind === "image" ? (
+                        <img
+                          src={att.content_url}
+                          alt={att.filename}
+                          className="yp-composer-thumb"
+                          onClick={() => setPreviewImage({ url: att.content_url, name: att.filename })}
+                        />
+                      ) : (
+                        <Paperclip size={12} />
+                      )}
+                      {att.kind === "file" ? (
+                        <Tooltip title="查看文档目录索引与解析状态">
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenAttachmentOutline(att.attachment_uid)}
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              padding: 0,
+                              cursor: "pointer",
+                              color: "inherit",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              font: "inherit",
+                            }}
+                          >
+                            <span>{att.filename}</span>
+                            {metaHint ? (
+                              <span
+                                className="yp-mono"
+                                style={{
+                                  fontSize: 10,
+                                  padding: "1px 5px",
+                                  borderRadius: 999,
+                                  background: isScanned ? "var(--yp-color-warning-bg, #fef3c7)" : "var(--yp-color-surface-muted)",
+                                  color: isScanned ? "var(--yp-color-warning-text, #b45309)" : "var(--yp-color-text-muted)",
+                                }}
+                              >
+                                {metaHint}
+                              </span>
+                            ) : null}
+                          </button>
+                        </Tooltip>
+                      ) : (
+                        <span>{att.filename}</span>
+                      )}
+                      <button
+                        type="button"
+                        className="yp-composer-chip-close"
+                        aria-label="移除"
+                        onClick={() => void handleRemoveAttachment(att.attachment_uid)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
                 {uploadingFiles ? (
                   <span className="yp-composer-chip">
                     <Spin size="small" />
@@ -3443,6 +3607,119 @@ export default function ChatPage() {
       </Modal>
 
       <ArtifactPreviewDrawer artifact={previewArt} onClose={() => setPreviewArt(null)} />
+
+      <Drawer
+        title={outlineData ? `文档目录 · ${outlineData.filename}` : "文档目录与解析状态"}
+        open={outlineOpen}
+        onClose={() => setOutlineOpen(false)}
+        width={520}
+      >
+        <Spin spinning={outlineLoading}>
+          {outlineData ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <Space size={6} wrap>
+                <Tag>{outlineData.total_chars.toLocaleString()} 字</Tag>
+                {outlineData.page_count > 0 ? <Tag>{outlineData.page_count} 页</Tag> : null}
+                <Tag>{outlineData.section_count} 个章节/分段</Tag>
+                {outlineData.is_long_document ? <Tag color="blue">长文档分段索引</Tag> : null}
+                {outlineData.parse_status === "needs_ocr" ? <Tag color="orange">扫描 PDF · 待 OCR</Tag> : null}
+                {outlineData.parse_status === "partial_ocr" ? <Tag color="gold">部分扫描页待 OCR</Tag> : null}
+                {outlineData.parse_status === "ocr_parsed" ? <Tag color="green">已完成视觉 OCR</Tag> : null}
+              </Space>
+
+              {outlineData.is_scanned_pdf ? (
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: "var(--yp-radius-md)",
+                    border: "1px solid var(--yp-color-border)",
+                    background: "var(--yp-color-surface-muted)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>
+                    {outlineData.scanned_pages.length > 0
+                      ? `待识别扫描页：第 ${outlineData.scanned_pages.slice(0, 15).join(", ")} 页${outlineData.scanned_pages.length > 15 ? ` 等共 ${outlineData.scanned_pages.length} 页` : ""}`
+                      : "全部扫描页均已完成 OCR 识别"}
+                    {outlineData.ocr_pages.length > 0 ? `（已识别 ${outlineData.ocr_pages.length} 页）` : ""}
+                  </div>
+                  <Space size={8} wrap>
+                    <span style={{ fontSize: 12 }}>页码范围：</span>
+                    <InputNumber
+                      size="small"
+                      min={1}
+                      max={Math.max(1, outlineData.page_count)}
+                      value={ocrStartPage}
+                      onChange={(v) => setOcrStartPage(Number(v || 1))}
+                      style={{ width: 68 }}
+                    />
+                    <span>-</span>
+                    <InputNumber
+                      size="small"
+                      min={ocrStartPage}
+                      max={Math.max(ocrStartPage, outlineData.page_count)}
+                      value={ocrEndPage}
+                      onChange={(v) => setOcrEndPage(Number(v || ocrStartPage))}
+                      style={{ width: 68 }}
+                    />
+                    <Button
+                      type="primary"
+                      size="small"
+                      loading={ocrRunning}
+                      onClick={() => void handleTriggerAttachmentOcr()}
+                    >
+                      视觉 OCR 识别（单次最多10页）
+                    </Button>
+                  </Space>
+                </div>
+              ) : null}
+
+              <div>
+                <div style={{ fontWeight: 500, fontSize: 13, marginBottom: 8 }}>章节 / 分段索引</div>
+                {outlineData.sections.length === 0 ? (
+                  <Empty description="暂无目录索引" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    {outlineData.sections.map((sec) => (
+                      <div
+                        key={sec.section_id}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          padding: "6px 10px",
+                          paddingLeft: 10 + Math.max(0, sec.level - 1) * 14,
+                          borderRadius: "var(--yp-radius-sm)",
+                          border: "1px solid var(--yp-color-border-subtle)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span className="yp-mono" style={{ color: "var(--yp-color-text-muted)", marginRight: 6 }}>
+                            {sec.section_id}
+                          </span>
+                          {sec.title}
+                        </span>
+                        <span className="yp-mono" style={{ flexShrink: 0, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                          {sec.page_start
+                            ? sec.page_end && sec.page_end !== sec.page_start
+                              ? `P${sec.page_start}-${sec.page_end} · `
+                              : `P${sec.page_start} · `
+                            : ""}
+                          {sec.char_count}字
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </Spin>
+      </Drawer>
 
       <Drawer
         title="运行检查（Run Inspector）"

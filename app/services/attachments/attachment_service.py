@@ -3,30 +3,30 @@
 # @File    : attachment_service.py
 
 import hashlib
-import io
 import mimetypes
 from pathlib import Path
-import re
 from typing import Any
-import xml.etree.ElementTree as ET
-import zipfile
-import zlib
 
 from fastapi import UploadFile
+import shortuuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.models.base import shanghai_now
 from app.models.sessions.attachment import Attachment
-import shortuuid
+from app.services.attachments.document_indexer import (
+    cleanup_attachment_sidecars,
+    parse_document_structured,
+    read_attachment_index,
+    write_attachment_sidecars,
+)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _UPLOAD_ROOT = _PROJECT_ROOT / "storage" / "uploads"
 
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
-_MAX_FILE_BYTES = 15 * 1024 * 1024  # 15 MB
-_MAX_EXTRACTED_CHARS = 60_000
 
 _IMAGE_MIME_TO_EXT: dict[str, str] = {
     "image/png": ".png",
@@ -71,9 +71,6 @@ _TEXT_DOC_EXTS = {
 }
 _DOC_EXTS = _TEXT_DOC_EXTS | {".pdf", ".docx"}
 
-_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
-_PDF_PAREN_TEXT_RE = re.compile(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)")
-
 
 def _safe_filename(raw_name: str | None, fallback: str) -> str:
     """清洗上传文件名，去除路径分隔符与控制字符。"""
@@ -111,93 +108,15 @@ def _detect_kind_and_mime(filename: str, content_type: str | None) -> tuple[str,
     )
 
 
-def _decode_text_bytes(raw_bytes: bytes) -> str:
-    """按常见编码顺序尝试解码文本内容。"""
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
-        try:
-            return raw_bytes.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw_bytes.decode("utf-8", errors="replace")
-
-
-def _extract_docx_text(raw_bytes: bytes) -> str:
-    """使用 Python 标准库提取 DOCX 正文段落文本。"""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-        if "word/document.xml" not in zf.namelist():
-            return ""
-        xml_bytes = zf.read("word/document.xml")
-    root = ET.fromstring(xml_bytes)
-    paragraphs: list[str] = []
-    for p in root.iter():
-        if p.tag.endswith("}p") or p.tag == "p":
-            texts = [node.text for node in p.iter() if (node.tag.endswith("}t") or node.tag == "t") and node.text]
-            if texts:
-                paragraphs.append("".join(texts))
-    return "\n".join(paragraphs).strip()
-
-
-def _extract_pdf_text(raw_bytes: bytes) -> str:
-    """提取 PDF 文本：优先使用 pypdf（如已安装），否则使用纯标准库流解析降级。"""
-    try:
-        from pypdf import PdfReader  # type: ignore[import-not-found]
-
-        reader = PdfReader(io.BytesIO(raw_bytes))
-        pages = [(page.extract_text() or "").strip() for page in reader.pages]
-        joined = "\n\n".join(p for p in pages if p).strip()
-        if joined:
-            return joined
-    except Exception:
-        pass
-
-    # 纯标准库降级：解压 FlateDecode 内容流并提取文本算子中的字面量字符串
-    chunks: list[str] = []
-    for match in _PDF_STREAM_RE.finditer(raw_bytes):
-        raw_stream = match.group(1)
-        data = raw_stream
-        try:
-            data = zlib.decompress(raw_stream)
-        except Exception:
-            pass
-        if b"BT" not in data and b"Tj" not in data and b"TJ" not in data:
-            continue
-        for t_match in _PDF_PAREN_TEXT_RE.finditer(data):
-            token = t_match.group(1)
-            token = token.replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\").replace(rb"\n", b"\n")
-            try:
-                decoded = token.decode("utf-8")
-            except UnicodeDecodeError:
-                decoded = token.decode("latin-1", errors="ignore")
-            cleaned = "".join(ch for ch in decoded if ch.isprintable() or ch in "\n\t ")
-            if cleaned.strip():
-                chunks.append(cleaned)
-    return " ".join(chunks).strip()
-
-
 def extract_document_text(raw_bytes: bytes, filename: str, mime_type: str) -> tuple[str | None, str]:
-    """解析文档正文并返回 (extracted_text, parse_status)。"""
-    ext = Path(filename).suffix.lower()
-    try:
-        if ext == ".docx" or mime_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-            text = _extract_docx_text(raw_bytes)
-        elif ext == ".pdf" or mime_type == "application/pdf":
-            text = _extract_pdf_text(raw_bytes)
-        else:
-            text = _decode_text_bytes(raw_bytes)
-
-        text = text.strip()
-        if not text:
-            return None, "unsupported"
-        if len(text) > _MAX_EXTRACTED_CHARS:
-            text = text[:_MAX_EXTRACTED_CHARS] + "\n...[文档内容过长，已截断]"
-        return text, "parsed"
-    except Exception:
-        return None, "failed"
+    """解析文档正文并返回 (db_preview_text, parse_status)。"""
+    parsed = parse_document_structured(raw_bytes, filename, mime_type)
+    return parsed["db_preview_text"], str(parsed["parse_status"])
 
 
 def serialize_attachment(att: Attachment) -> dict[str, Any]:
     """序列化附件元数据供前端展示与消息 parts_json 复用。"""
-    return {
+    base: dict[str, Any] = {
         "attachment_uid": att.attachment_uid,
         "session_uid": att.session_uid,
         "message_uid": att.message_uid,
@@ -210,6 +129,22 @@ def serialize_attachment(att: Attachment) -> dict[str, Any]:
         "content_url": f"/api/v1/attachments/{att.attachment_uid}/content",
         "create_time": att.create_time.strftime("%Y-%m-%d %H:%M:%S") if att.create_time else None,
     }
+    if att.kind == "file":
+        idx = read_attachment_index(att)
+        scanned_pages = list(idx.get("scanned_pages") or [])
+        ocr_pages = list(idx.get("ocr_pages") or [])
+        base.update(
+            {
+                "page_count": int(idx.get("page_count") or 0),
+                "section_count": int(idx.get("section_count") or len(idx.get("sections") or [])),
+                "is_long_document": bool(idx.get("is_long_document")),
+                "is_scanned_pdf": bool(idx.get("is_scanned_pdf")),
+                "scanned_page_count": len(scanned_pages),
+                "ocr_page_count": len(ocr_pages),
+                "truncated": bool(idx.get("truncated")),
+            }
+        )
+    return base
 
 
 def _resolve_disk_path(storage_rel_path: str) -> Path:
@@ -237,7 +172,8 @@ async def upload_attachment(
     filename = _safe_filename(file.filename, fallback=f"{att_uid}.bin")
     kind, mime_type, safe_ext = _detect_kind_and_mime(filename, file.content_type)
 
-    limit = _MAX_IMAGE_BYTES if kind == "image" else _MAX_FILE_BYTES
+    max_file_bytes = max(15, int(get_config().ATTACHMENT_MAX_FILE_MB or 50)) * 1024 * 1024
+    limit = _MAX_IMAGE_BYTES if kind == "image" else max_file_bytes
     if len(raw_bytes) > limit:
         mb = limit // (1024 * 1024)
         raise CustomException(status_code=400, detail=f"文件体积超过上限（最大 {mb} MB）", custom_code=10005)
@@ -249,9 +185,14 @@ async def upload_attachment(
     disk_path.write_bytes(raw_bytes)
 
     extracted_text: str | None = None
+    total_chars = 0
     parse_status = "image_ready"
     if kind == "file":
-        extracted_text, parse_status = extract_document_text(raw_bytes, filename, mime_type)
+        parsed = parse_document_structured(raw_bytes, filename, mime_type)
+        extracted_text = parsed["db_preview_text"]
+        total_chars = int(parsed["total_chars"] or 0)
+        parse_status = str(parsed["parse_status"])
+        write_attachment_sidecars(disk_path, str(parsed["full_text"] or ""), parsed["index"])
 
     item = Attachment(
         attachment_uid=att_uid,
@@ -264,7 +205,7 @@ async def upload_attachment(
         sha256=hashlib.sha256(raw_bytes).hexdigest(),
         storage_rel_path=rel_path,
         extracted_text=extracted_text,
-        extracted_chars=len(extracted_text) if extracted_text else 0,
+        extracted_chars=total_chars,
         parse_status=parse_status,
     )
     db.add(item)
@@ -307,8 +248,34 @@ async def delete_attachment(db: AsyncSession, owner_id: int, attachment_uid: str
         disk_path = _resolve_disk_path(item.storage_rel_path)
         if disk_path.exists():
             disk_path.unlink()
+        cleanup_attachment_sidecars(disk_path)
     except Exception:
         pass
+
+
+async def load_session_file_attachments(
+    db: AsyncSession,
+    session_uid: str,
+    *,
+    limit: int = 20,
+) -> list[Attachment]:
+    """加载指定会话下最近上传的文档类附件（供多轮持续分段阅读与全文检索）。"""
+    clean_sess = (session_uid or "").strip()
+    if not clean_sess:
+        return []
+    rows = (
+        await db.execute(
+            select(Attachment)
+            .where(
+                Attachment.session_uid == clean_sess,
+                Attachment.kind == "file",
+                Attachment.is_deleted == 0,
+            )
+            .order_by(Attachment.id.desc())
+            .limit(max(1, min(limit, 50)))
+        )
+    ).scalars().all()
+    return list(rows)
 
 
 async def load_attachments_for_user(

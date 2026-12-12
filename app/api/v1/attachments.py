@@ -6,15 +6,23 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.response import api_response
 from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.services.attachments import attachment_service
+from app.services.attachments import attachment_service, document_indexer
 
 router = APIRouter(prefix="/attachments", tags=["附件与多模态"])
+
+
+class AttachmentOcrIn(BaseModel):
+    """触发 PDF 扫描页视觉 OCR 识别入参。"""
+
+    start_page: int = Field(default=1, ge=1, description="起始页码（从 1 开始）")
+    end_page: int = Field(default=5, ge=1, description="结束页码（单次最多 10 页）")
 
 
 @router.post("", summary="上传对话附件或图片")
@@ -49,6 +57,44 @@ async def get_attachment_content(
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, max-age=3600",
         },
+    )
+
+
+@router.get("/{attachment_uid}/outline", summary="获取文档附件目录索引与解析状态")
+async def get_attachment_outline(
+    attachment_uid: str,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """返回文档附件的章节/分段目录索引、页数、扫描页列表与解析状态。"""
+    att = await attachment_service.get_attachment_for_user(db, admin.id, attachment_uid)
+    data = document_indexer.get_attachment_outline(att)
+    return api_response(data=data)
+
+
+@router.post("/{attachment_uid}/ocr", summary="对扫描 PDF 指定页码执行视觉 OCR 识别")
+async def trigger_attachment_ocr(
+    attachment_uid: str,
+    payload: AttachmentOcrIn,
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """将扫描 PDF 指定页码渲染为图像并通过平台视觉模型执行 OCR，合并写回索引。"""
+    att = await attachment_service.get_attachment_for_user(db, admin.id, attachment_uid)
+    ocr_res = await document_indexer.ocr_pdf_attachment_pages(
+        db,
+        att,
+        start_page=payload.start_page,
+        end_page=payload.end_page,
+        max_pages=10,
+    )
+    return api_response(
+        data={
+            **ocr_res,
+            "attachment": attachment_service.serialize_attachment(att),
+            "outline": document_indexer.get_attachment_outline(att),
+        },
+        message="OCR 识别完成",
     )
 
 

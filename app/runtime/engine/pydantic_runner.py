@@ -38,7 +38,8 @@ from app.models.runs.run_tool_invocation import RunToolInvocation
 from app.models.sessions.agent_session import AgentSession
 from app.models.sessions.attachment import Attachment
 from app.models.sessions.session_message import SessionMessage
-from app.services.attachments.attachment_service import read_attachment_bytes
+from app.services.attachments import document_indexer
+from app.services.attachments.attachment_service import load_session_file_attachments, read_attachment_bytes
 from app.services.knowledge import rag_service
 from app.services.resources.skill_package_service import (
     load_skill_ypoint_config,
@@ -280,16 +281,65 @@ def _prepare_multimodal_turn_input(
                 )
         else:
             stats["att_count"] += 1
-            body = (att.extracted_text or "").strip()
-            if body:
+            idx = document_indexer.read_attachment_index(att)
+            full_body = document_indexer.read_attachment_full_text(att)
+            total_chars = len(full_body)
+            page_count = int(idx.get("page_count") or 0)
+            sections = list(idx.get("sections") or [])
+            scanned_pages = list(idx.get("scanned_pages") or [])
+            is_long_doc = total_chars > document_indexer.LONG_DOCUMENT_THRESHOLD_CHARS
+
+            if att.parse_status in {"needs_ocr", "partial_ocr"} and scanned_pages:
+                scanned_preview = ", ".join(str(p) for p in scanned_pages[:20])
+                if len(scanned_pages) > 20:
+                    scanned_preview += f" 等共 {len(scanned_pages)} 页"
+                header = (
+                    f"--- 参考附件：{att.filename} (attachment_uid={att.attachment_uid}, {att.size_bytes} bytes, "
+                    f"共 {page_count} 页, parse_status={att.parse_status}) ---\n"
+                    f"[扫描件提示：检测到 {len(scanned_pages)} 页扫描图像页（页码：{scanned_preview}）。"
+                    f"如需读取扫描页文字/表格，请调用 ocr_attachment_pages(attachment_uid=\"{att.attachment_uid}\", "
+                    "start_page=..., end_page=...) 执行视觉 OCR；"
+                    "已有文本页可调用 get_attachment_outline / read_attachment_section / search_attachment 查阅。]"
+                )
+                if full_body and att.parse_status == "partial_ocr":
+                    excerpt = full_body[: min(6_000, max(0, max_total_doc_chars - total_doc_chars))]
+                    total_doc_chars += len(excerpt)
+                    block = f"{header}\n\n【已提取文本节选】\n{excerpt}"
+                else:
+                    block = header
+            elif full_body and is_long_doc:
+                toc_lines = []
+                for sec in sections[:60]:
+                    p_str = ""
+                    if sec.get("page_start"):
+                        p1, p2 = sec.get("page_start"), sec.get("page_end") or sec.get("page_start")
+                        p_str = f", 第{p1}页" if p1 == p2 else f", 第{p1}-{p2}页"
+                    toc_lines.append(f"  - {sec['section_id']} | {sec['title']} ({sec['char_count']}字{p_str})")
+                if len(sections) > 60:
+                    toc_lines.append(f"  - ...（共 {len(sections)} 个章节/分段，完整目录请调用 get_attachment_outline）")
                 remain = max(0, max_total_doc_chars - total_doc_chars)
-                clipped = body[: min(max_single_doc_chars, remain)]
-                if len(body) > len(clipped):
-                    clipped += "\n...[节选截断]"
+                excerpt_len = min(6_000, remain)
+                excerpt = full_body[:excerpt_len]
+                total_doc_chars += len(excerpt)
+                page_part = f", {page_count} 页" if page_count else ""
+                block = (
+                    f"--- 长文档附件：{att.filename} (attachment_uid={att.attachment_uid}, 共 {total_chars} 字{page_part}, {len(sections)} 个章节/分段) ---\n"
+                    "【文档目录索引】\n"
+                    + "\n".join(toc_lines)
+                    + "\n\n【文档开头节选】\n"
+                    + excerpt
+                    + "\n...[以上仅为长文档目录与开头节选；如需审查或查阅后续章节与具体参数，"
+                    "请调用 read_attachment_section 或 search_attachment 分段精读，不要臆测未读内容]"
+                )
+            elif full_body:
+                remain = max(0, max_total_doc_chars - total_doc_chars)
+                clipped = full_body[: min(max_single_doc_chars, remain)]
+                if len(full_body) > len(clipped):
+                    clipped += "\n...[节选截断，完整内容可调用 read_attachment_section 读取]"
                 total_doc_chars += len(clipped)
-                block = f"--- 参考附件：{att.filename} ({att.size_bytes} bytes) ---\n{clipped}"
+                block = f"--- 参考附件：{att.filename} (attachment_uid={att.attachment_uid}, {att.size_bytes} bytes) ---\n{clipped}"
             else:
-                block = f"--- 参考附件：{att.filename}（暂未能提取纯文本，parse_status={att.parse_status}） ---"
+                block = f"--- 参考附件：{att.filename} (attachment_uid={att.attachment_uid}，暂未能提取纯文本，parse_status={att.parse_status}) ---"
             doc_blocks.append(block)
             stats["att_bytes"] += _estimate_bytes(block)
             stats["att_tokens"] += _estimate_tokens(block)
@@ -1275,6 +1325,7 @@ async def _execute_real_pydantic_ai(
     subagent_semaphore: asyncio.Semaphore | None = None,
     usage_sink: dict[str, Any] | None = None,
     attachments: list[Attachment] | None = None,
+    session_file_attachments: list[Attachment] | None = None,
     resume_entries: list[dict[str, Any]] | None = None,
     context_summary: str | None = None,
 ) -> tuple[str, list[str], bool]:
@@ -1357,6 +1408,10 @@ async def _execute_real_pydantic_ai(
         if s.get("package_uri") and (s.get("package_manifest") or [])
     }
     bound_kbs = [kb for kb in (snapshot.get("knowledge_bases") or []) if kb.get("kb_uid")]
+    file_attachments_map: dict[str, Attachment] = {}
+    for att_item in [*(attachments or []), *(session_file_attachments or [])]:
+        if att_item.kind == "file" and att_item.attachment_uid not in file_attachments_map:
+            file_attachments_map[att_item.attachment_uid] = att_item
 
     async def _close_open_reasoning() -> None:
         nonlocal reasoning_started
@@ -1523,6 +1578,131 @@ async def _execute_real_pydantic_ai(
                     except Exception as exc:
                         detail = getattr(exc, "detail", str(exc))
                         return json.dumps({"ok": False, "error": str(detail)}, ensure_ascii=False)
+
+        if file_attachments_map:
+
+            def _resolve_att(att_key: str) -> Attachment | None:
+                clean_k = str(att_key or "").strip()
+                if clean_k in file_attachments_map:
+                    return file_attachments_map[clean_k]
+                for item in file_attachments_map.values():
+                    if item.filename == clean_k:
+                        return item
+                if len(file_attachments_map) == 1 and not clean_k:
+                    return next(iter(file_attachments_map.values()))
+                return None
+
+            @ag.tool_plain
+            async def get_attachment_outline(attachment_uid: str) -> str:
+                """获取用户上传长文档的完整目录索引、总字数、页数与扫描页信息。"""
+                att_obj = _resolve_att(attachment_uid)
+                if not att_obj:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"未找到附件 {attachment_uid}",
+                            "available_attachments": [
+                                {"attachment_uid": a.attachment_uid, "filename": a.filename}
+                                for a in file_attachments_map.values()
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                return json.dumps({"ok": True, **document_indexer.get_attachment_outline(att_obj)}, ensure_ascii=False)
+
+            @ag.tool_plain
+            async def read_attachment_section(
+                attachment_uid: str,
+                section_id: str | None = None,
+                start_page: int | None = None,
+                end_page: int | None = None,
+                start_char: int | None = None,
+                max_chars: int = 12000,
+            ) -> str:
+                """按章节编号（section_id）、PDF 页码范围（start_page/end_page）或字符偏移（start_char）分段精读长文档正文。"""
+                att_obj = _resolve_att(attachment_uid)
+                if not att_obj:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"未找到附件 {attachment_uid}",
+                            "available_attachments": [
+                                {"attachment_uid": a.attachment_uid, "filename": a.filename}
+                                for a in file_attachments_map.values()
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                res = document_indexer.read_attachment_section(
+                    att_obj,
+                    section_id=section_id,
+                    start_page=start_page,
+                    end_page=end_page,
+                    start_char=start_char,
+                    max_chars=max_chars,
+                )
+                return json.dumps(res, ensure_ascii=False)
+
+            @ag.tool_plain
+            async def search_attachment(attachment_uid: str, query: str, max_hits: int = 10) -> str:
+                """在用户上传的长文档全文中按关键词检索，返回命中的章节、页码与上下文摘要。"""
+                att_obj = _resolve_att(attachment_uid)
+                if not att_obj:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"未找到附件 {attachment_uid}",
+                            "available_attachments": [
+                                {"attachment_uid": a.attachment_uid, "filename": a.filename}
+                                for a in file_attachments_map.values()
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                res = document_indexer.search_attachment_text(att_obj, query, max_hits=max_hits)
+                return json.dumps(res, ensure_ascii=False)
+
+            @ag.tool_plain
+            async def ocr_attachment_pages(attachment_uid: str, start_page: int = 1, end_page: int = 3) -> str:
+                """对扫描 PDF 附件的指定页码范围（单次最多 5 页）执行视觉 OCR 识别并写回文档索引。"""
+                att_obj = _resolve_att(attachment_uid)
+                if not att_obj:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"未找到附件 {attachment_uid}",
+                            "available_attachments": [
+                                {"attachment_uid": a.attachment_uid, "filename": a.filename}
+                                for a in file_attachments_map.values()
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                try:
+                    async with AsyncSessionLocal() as db:
+                        fresh_att = (
+                            await db.execute(
+                                select(Attachment).where(
+                                    Attachment.attachment_uid == att_obj.attachment_uid,
+                                    Attachment.is_deleted == 0,
+                                )
+                            )
+                        ).scalars().first()
+                        if not fresh_att:
+                            return json.dumps({"ok": False, "error": "附件不存在或已被删除"}, ensure_ascii=False)
+                        ocr_res = await document_indexer.ocr_pdf_attachment_pages(
+                            db,
+                            fresh_att,
+                            start_page=start_page,
+                            end_page=end_page,
+                            max_pages=5,
+                            preferred_model_cfg=model_cfg,
+                        )
+                        file_attachments_map[fresh_att.attachment_uid] = fresh_att
+                        return json.dumps(ocr_res, ensure_ascii=False)
+                except Exception as exc:
+                    detail = getattr(exc, "detail", str(exc))
+                    return json.dumps({"ok": False, "error": str(detail)}, ensure_ascii=False)
 
         if bound_kbs:
 
@@ -2343,6 +2523,7 @@ async def execute_root_run(
             ).scalars().all()
             by_uid = {a.attachment_uid: a for a in att_rows}
             turn_attachments = [by_uid[u] for u in att_uids if u in by_uid]
+        session_file_attachments = await load_session_file_attachments(db, session_uid)
         run_row.state = RunState.RUNNING
         if not run_row.started_at:
             run_row.started_at = shanghai_now(naive=True)
@@ -2426,6 +2607,7 @@ async def execute_root_run(
                 history_messages=effective_history,
                 usage_sink=root_usage,
                 attachments=turn_attachments,
+                session_file_attachments=session_file_attachments,
                 resume_entries=resume_entries,
                 context_summary=active_context_summary,
             )
