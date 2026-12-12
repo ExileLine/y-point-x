@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_config, normalize_env
 from app.core.enums import Environment
+from app.core.telemetry import init_telemetry
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db, init_db
 from app.runtime.executor.run_executor import run_executor
@@ -111,6 +112,7 @@ async def startup_event(app: FastAPI) -> None:
 
     try:
         app.state.project_config = project_config.model_dump()
+        init_telemetry(project_config)
         await _init_db()
         if project_config.REDIS_ENABLED:
             await _init_redis()

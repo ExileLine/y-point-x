@@ -1951,6 +1951,30 @@ body,
   transform: scale(1.04);
 }
 
+.yp-analytics-table .ant-spin-container {
+  display: flex;
+  flex-direction: column;
+  height: 472px;
+  border: var(--yp-border-width) solid var(--yp-color-border-subtle);
+  border-radius: var(--yp-radius-md);
+  background-color: var(--yp-color-surface);
+  overflow: hidden;
+}
+
+.yp-analytics-table .ant-table {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background-color: transparent;
+}
+
+.yp-analytics-table.ant-table-wrapper .ant-table-pagination.ant-pagination {
+  margin: 0;
+  padding: 8px 12px;
+  border-top: var(--yp-border-width) solid var(--yp-color-border-subtle);
+  background-color: var(--yp-color-surface);
+}
+
 @media (max-width: 1024px) {
   .yp-hide-narrow {
     display: none;

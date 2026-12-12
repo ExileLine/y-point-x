@@ -1,9 +1,17 @@
-import { App as AntdApp, Button, Drawer, Input, Select, Space, Table, Tag } from "antd";
-import { ExternalLink, Eye, FileText } from "lucide-react";
+import { App as AntdApp, Button, Drawer, Empty, Input, Segmented, Select, Space, Spin, Table, Tabs, Tag, Tooltip } from "antd";
+import { BarChart3, ExternalLink, Eye, FileText, ListTree, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { ApiError, request, type ArtifactMeta, type PaginatedResult, type RunSummaryItem } from "../api";
+import {
+  ApiError,
+  fetchRunsAnalytics,
+  request,
+  type ArtifactMeta,
+  type PaginatedResult,
+  type RunsAnalyticsResult,
+  type RunSummaryItem,
+} from "../api";
 import { ArtifactPreviewDrawer } from "../components/ArtifactPreviewDrawer";
 import { StatusBadge } from "../components/StatusBadge";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
@@ -23,9 +31,17 @@ interface RunTreeData {
   artifacts: ArtifactMeta[];
 }
 
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 10_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return tokens.toLocaleString();
+}
+
 export default function RunsPage() {
   const navigate = useNavigate();
   const { message } = AntdApp.useApp();
+  const [activeTab, setActiveTab] = useState<string>("trace");
+
   const [runs, setRuns] = useState<RunSummaryItem[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -35,6 +51,10 @@ export default function RunsPage() {
   const [appliedQuery, setAppliedQuery] = useState("");
   const debouncedSearch = useDebouncedValue(searchText, 300);
 
+  const [analyticsDays, setAnalyticsDays] = useState<number>(7);
+  const [analytics, setAnalytics] = useState<RunsAnalyticsResult | null>(null);
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+
   useEffect(() => {
     const trimmed = debouncedSearch.trim();
     if (trimmed !== appliedQuery) {
@@ -42,6 +62,7 @@ export default function RunsPage() {
       setPage(1);
     }
   }, [appliedQuery, debouncedSearch]);
+
   const [loading, setLoading] = useState(true);
   const [tree, setTree] = useState<RunTreeData | null>(null);
   const [previewArt, setPreviewArt] = useState<ArtifactMeta | null>(null);
@@ -68,9 +89,27 @@ export default function RunsPage() {
     }
   }, [appliedQuery, message, page, pageSize, stateFilter]);
 
+  const loadAnalytics = useCallback(async () => {
+    setLoadingAnalytics(true);
+    try {
+      const data = await fetchRunsAnalytics(analyticsDays);
+      setAnalytics(data);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : "加载运行分析数据失败");
+    } finally {
+      setLoadingAnalytics(false);
+    }
+  }, [analyticsDays, message]);
+
   useEffect(() => {
-    loadRuns();
+    void loadRuns();
   }, [loadRuns]);
+
+  useEffect(() => {
+    if (activeTab === "analytics") {
+      void loadAnalytics();
+    }
+  }, [activeTab, loadAnalytics]);
 
   const openTree = async (runUid: string) => {
     try {
@@ -87,91 +126,388 @@ export default function RunsPage() {
         <div className="yp-page-header">
           <div>
             <h1 className="yp-page-title">运行记录（Execution Trace）</h1>
-            <p className="yp-page-subtitle">查看历史主/子 Agent 运行树、任务拆解进度、工具调用与失败归因。</p>
+            <p className="yp-page-subtitle">查看主/子 Agent 运行树、产物归档，以及 Token 成本、延迟与用户反馈评测。</p>
           </div>
-          <Space size={8} wrap>
-            <Input.Search
-              allowClear
-              placeholder="搜索 Run ID / Agent / 摘要"
-              style={{ width: 240 }}
-              value={searchText}
-              onChange={(e) => {
-                const v = e.target.value;
-                setSearchText(v);
-                if (!v.trim() && appliedQuery) {
-                  setAppliedQuery("");
+          {activeTab === "trace" ? (
+            <Space size={8} wrap>
+              <Input.Search
+                allowClear
+                placeholder="搜索 Run ID / Agent / 摘要"
+                style={{ width: 240 }}
+                value={searchText}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSearchText(v);
+                  if (!v.trim() && appliedQuery) {
+                    setAppliedQuery("");
+                    setPage(1);
+                  }
+                }}
+                onSearch={(v) => {
+                  setAppliedQuery(v.trim());
                   setPage(1);
-                }
-              }}
-              onSearch={(v) => {
-                setAppliedQuery(v.trim());
-                setPage(1);
-              }}
-            />
-            <Select
-              allowClear
-              style={{ width: 150 }}
-              placeholder="按状态筛选"
-              value={stateFilter}
-              onChange={(val) => {
-                setStateFilter(val);
-                setPage(1);
-              }}
-              options={[
-                { value: "running", label: "运行中" },
-                { value: "waiting_resume", label: "等待审批" },
-                { value: "completed", label: "已完成" },
-                { value: "failed", label: "失败" },
-                { value: "cancelled", label: "已取消" },
-              ]}
-            />
-          </Space>
+                }}
+              />
+              <Select
+                allowClear
+                style={{ width: 150 }}
+                placeholder="按状态筛选"
+                value={stateFilter}
+                onChange={(val) => {
+                  setStateFilter(val);
+                  setPage(1);
+                }}
+                options={[
+                  { value: "running", label: "运行中" },
+                  { value: "waiting_resume", label: "等待审批" },
+                  { value: "completed", label: "已完成" },
+                  { value: "failed", label: "失败" },
+                  { value: "cancelled", label: "已取消" },
+                ]}
+              />
+            </Space>
+          ) : (
+            <Space size={8} wrap>
+              <Segmented
+                value={analyticsDays}
+                onChange={(val) => setAnalyticsDays(Number(val))}
+                options={[
+                  { label: "近 1 天", value: 1 },
+                  { label: "近 7 天", value: 7 },
+                  { label: "近 30 天", value: 30 },
+                ]}
+              />
+              <Button icon={<RefreshCw size={14} />} loading={loadingAnalytics} onClick={() => void loadAnalytics()}>
+                刷新
+              </Button>
+            </Space>
+          )}
         </div>
 
         <div className="yp-panel">
-          <Table<RunSummaryItem>
-            rowKey="run_uid"
-            loading={loading}
-            dataSource={runs}
-            pagination={{
-              current: page,
-              pageSize,
-              total,
-              showSizeChanger: true,
-              pageSizeOptions: [10, 20, 50, 100],
-              showTotal: (t) => `共 ${t} 条`,
-              onChange: (nextPage, nextSize) => {
-                setPage(nextSize !== pageSize ? 1 : nextPage);
-                setPageSize(nextSize);
-              },
-            }}
-            columns={[
+          <Tabs
+            activeKey={activeTab}
+            onChange={(key) => setActiveTab(key)}
+            items={[
               {
-                title: "Run ID",
-                dataIndex: "run_uid",
-                render: (v: string) => <span className="yp-mono">{v}</span>,
-              },
-              { title: "主 Agent", dataIndex: "agent_name" },
-              { title: "触发方式", dataIndex: "trigger_type", render: (v: string) => <Tag>{v}</Tag> },
-              { title: "状态", dataIndex: "state", render: (v: string) => <StatusBadge value={v} /> },
-              { title: "创建时间", dataIndex: "create_time", render: (v: string | null) => <span className="yp-mono">{v || "-"}</span> },
-              {
-                title: "操作",
-                key: "actions",
-                render: (_v, row) => (
-                  <Space size={4}>
-                    <Button type="link" size="small" icon={<Eye size={13} />} onClick={() => openTree(row.run_uid)}>
-                      查看树
-                    </Button>
-                    <Button
-                      type="link"
-                      size="small"
-                      icon={<ExternalLink size={13} />}
-                      onClick={() => navigate(`/chat?session=${row.session_uid}`)}
-                    >
-                      回到会话
-                    </Button>
+                key: "trace",
+                label: (
+                  <Space size={6}>
+                    <ListTree size={14} />
+                    <span>运行轨迹</span>
                   </Space>
+                ),
+                children: (
+                  <Table<RunSummaryItem>
+                    rowKey="run_uid"
+                    loading={loading}
+                    dataSource={runs}
+                    pagination={{
+                      current: page,
+                      pageSize,
+                      total,
+                      showSizeChanger: true,
+                      pageSizeOptions: [10, 20, 50, 100],
+                      showTotal: (t) => `共 ${t} 条`,
+                      onChange: (nextPage, nextSize) => {
+                        setPage(nextSize !== pageSize ? 1 : nextPage);
+                        setPageSize(nextSize);
+                      },
+                    }}
+                    columns={[
+                      {
+                        title: "Run ID",
+                        dataIndex: "run_uid",
+                        render: (v: string) => <span className="yp-mono">{v}</span>,
+                      },
+                      { title: "主 Agent", dataIndex: "agent_name" },
+                      { title: "触发方式", dataIndex: "trigger_type", render: (v: string) => <Tag>{v}</Tag> },
+                      { title: "状态", dataIndex: "state", render: (v: string) => <StatusBadge value={v} /> },
+                      {
+                        title: "创建时间",
+                        dataIndex: "create_time",
+                        render: (v: string | null) => <span className="yp-mono">{v || "-"}</span>,
+                      },
+                      {
+                        title: "操作",
+                        key: "actions",
+                        render: (_v, row) => (
+                          <Space size={4}>
+                            <Button type="link" size="small" icon={<Eye size={13} />} onClick={() => openTree(row.run_uid)}>
+                              查看树
+                            </Button>
+                            <Button
+                              type="link"
+                              size="small"
+                              icon={<ExternalLink size={13} />}
+                              onClick={() => navigate(`/chat?session=${row.session_uid}`)}
+                            >
+                              回到会话
+                            </Button>
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                ),
+              },
+              {
+                key: "analytics",
+                label: (
+                  <Space size={6}>
+                    <BarChart3 size={14} />
+                    <span>分析与评测</span>
+                  </Space>
+                ),
+                children: (
+                  <Spin spinning={loadingAnalytics}>
+                    {analytics ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                            gap: 12,
+                          }}
+                        >
+                          <div className="yp-process-box">
+                            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>运行次数 / 成功率</div>
+                            <div className="yp-mono" style={{ marginTop: 6, fontSize: 16, fontWeight: 600 }}>
+                              {analytics.overview.total_runs} 次 · {analytics.overview.success_rate}%
+                            </div>
+                            <div style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                              完成 {analytics.overview.completed_runs} · 失败 {analytics.overview.failed_runs}
+                            </div>
+                          </div>
+
+                          <div className="yp-process-box">
+                            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>Token 总消耗</div>
+                            <div className="yp-mono" style={{ marginTop: 6, fontSize: 16, fontWeight: 600 }}>
+                              {formatCompactTokens(analytics.overview.total_tokens)}
+                            </div>
+                            <div className="yp-mono" style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                              入 {formatCompactTokens(analytics.overview.input_tokens)} · 出{" "}
+                              {formatCompactTokens(analytics.overview.output_tokens)}
+                            </div>
+                          </div>
+
+                          <div className="yp-process-box">
+                            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>平均 / P95 耗时 · TTFT</div>
+                            <div className="yp-mono" style={{ marginTop: 6, fontSize: 16, fontWeight: 600 }}>
+                              {analytics.overview.avg_duration_ms} / {analytics.overview.p95_duration_ms} ms
+                            </div>
+                            <div className="yp-mono" style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                              平均首字延迟 {analytics.overview.avg_ttft_ms} ms · 工具成功率 {analytics.overview.tool_success_rate}%
+                            </div>
+                          </div>
+
+                          <div className="yp-process-box">
+                            <div style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>用户反馈好评率</div>
+                            <div className="yp-mono" style={{ marginTop: 6, fontSize: 16, fontWeight: 600 }}>
+                              {analytics.overview.likes + analytics.overview.dislikes > 0
+                                ? `${analytics.overview.positive_rate}%`
+                                : "暂无反馈"}
+                            </div>
+                            <div style={{ marginTop: 4, fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                              赞 {analytics.overview.likes} · 踩 {analytics.overview.dislikes}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div
+                          className="yp-process-box"
+                          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}
+                        >
+                          <Space size={8} wrap>
+                            <span style={{ fontSize: 12, fontWeight: 500 }}>外部 OTLP / Langfuse 导出</span>
+                            <Tag color={analytics.telemetry.active ? "green" : "default"} style={{ marginInlineEnd: 0 }}>
+                              {analytics.telemetry.active ? `${analytics.telemetry.backend.toUpperCase()} 已启用` : "未启用（内置模式）"}
+                            </Tag>
+                          </Space>
+                          <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>{analytics.telemetry.note}</span>
+                        </div>
+
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))", gap: 16 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 500, fontSize: 13, marginBottom: 8 }}>
+                              按模型用量与延迟（{analytics.by_model.length}）
+                            </div>
+                            <Table
+                              className="yp-analytics-table"
+                              rowKey="model_code"
+                              size="small"
+                              pagination={{ pageSize: 10, size: "small", hideOnSinglePage: true, showSizeChanger: false }}
+                              dataSource={analytics.by_model}
+                              columns={[
+                                {
+                                  title: "模型",
+                                  dataIndex: "display_name",
+                                  ellipsis: true,
+                                  render: (_v, r) => (
+                                    <Tooltip title={r.model_code}>
+                                      <span style={{ fontWeight: 500 }}>{r.display_name}</span>
+                                    </Tooltip>
+                                  ),
+                                },
+                                { title: "次数", dataIndex: "runs", width: 64 },
+                                {
+                                  title: "Token",
+                                  dataIndex: "total_tokens",
+                                  width: 90,
+                                  render: (v: number) => <span className="yp-mono">{formatCompactTokens(v)}</span>,
+                                },
+                                {
+                                  title: "TTFT / 耗时",
+                                  key: "lat",
+                                  width: 125,
+                                  render: (_v, r) => (
+                                    <span className="yp-mono" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
+                                      {r.avg_ttft_ms} / {r.avg_duration_ms} ms
+                                    </span>
+                                  ),
+                                },
+                              ]}
+                            />
+                          </div>
+
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 500, fontSize: 13, marginBottom: 8 }}>
+                              按 Agent 运行分布（{analytics.by_agent.length}）
+                            </div>
+                            <Table
+                              className="yp-analytics-table"
+                              rowKey="agent_name"
+                              size="small"
+                              pagination={{ pageSize: 10, size: "small", hideOnSinglePage: true, showSizeChanger: false }}
+                              dataSource={analytics.by_agent}
+                              columns={[
+                                { title: "Agent", dataIndex: "agent_name", ellipsis: true },
+                                { title: "次数", dataIndex: "runs", width: 64 },
+                                {
+                                  title: "成功率",
+                                  dataIndex: "success_rate",
+                                  width: 80,
+                                  render: (v: number) => <span className="yp-mono">{v}%</span>,
+                                },
+                                {
+                                  title: "Token",
+                                  dataIndex: "total_tokens",
+                                  width: 90,
+                                  render: (v: number) => <span className="yp-mono">{formatCompactTokens(v)}</span>,
+                                },
+                                {
+                                  title: "均耗时",
+                                  dataIndex: "avg_duration_ms",
+                                  width: 86,
+                                  render: (v: number) => <span className="yp-mono">{v} ms</span>,
+                                },
+                              ]}
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <div style={{ fontWeight: 500, fontSize: 13, marginBottom: 8 }}>
+                            Top 工具调用健康度（共 {analytics.overview.tool_calls_total} 次）
+                          </div>
+                          <Table
+                            className="yp-analytics-table"
+                            rowKey={(r) => `${r.tool_source}_${r.tool_name}`}
+                            size="small"
+                            pagination={{ pageSize: 10, size: "small", hideOnSinglePage: true, showSizeChanger: false }}
+                            dataSource={analytics.by_tool}
+                            columns={[
+                              {
+                                title: "工具名称",
+                                dataIndex: "tool_name",
+                                ellipsis: true,
+                                render: (v: string) => <span className="yp-mono">{v}</span>,
+                              },
+                              { title: "来源", dataIndex: "tool_source", width: 130, render: (v: string) => <Tag>{v}</Tag> },
+                              { title: "调用次数", dataIndex: "calls", width: 90 },
+                              {
+                                title: "成功率",
+                                dataIndex: "success_rate",
+                                width: 90,
+                                render: (v: number) => (
+                                  <Tag color={v >= 95 ? "green" : v >= 80 ? "orange" : "red"}>{v}%</Tag>
+                                ),
+                              },
+                              {
+                                title: "平均耗时",
+                                dataIndex: "avg_duration_ms",
+                                width: 100,
+                                render: (v: number) => <span className="yp-mono">{v} ms</span>,
+                              },
+                            ]}
+                          />
+                        </div>
+
+                        <div>
+                          <div style={{ fontWeight: 500, fontSize: 13, marginBottom: 8 }}>
+                            差评复盘（最近 {analytics.recent_dislikes.length} 条点踩反馈）
+                          </div>
+                          {analytics.recent_dislikes.length === 0 ? (
+                            <Empty description="当前时间窗口内暂无点踩反馈" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                          ) : (
+                            <Table
+                              rowKey="message_uid"
+                              size="small"
+                              pagination={{ pageSize: 6, size: "small", hideOnSinglePage: true, showSizeChanger: false }}
+                              dataSource={analytics.recent_dislikes}
+                              columns={[
+                                {
+                                  title: "时间",
+                                  dataIndex: "create_time",
+                                  width: 165,
+                                  render: (v: string | null) => <span className="yp-mono" style={{ fontSize: 12 }}>{v || "-"}</span>,
+                                },
+                                {
+                                  title: "标签与原因",
+                                  key: "reason",
+                                  width: 240,
+                                  render: (_v, r) => (
+                                    <div>
+                                      <Space size={4} wrap>
+                                        {r.tags.map((t) => (
+                                          <Tag key={t} color="orange" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                                            {t}
+                                          </Tag>
+                                        ))}
+                                      </Space>
+                                      {r.reason ? <div style={{ fontSize: 12, marginTop: 4 }}>{r.reason}</div> : null}
+                                    </div>
+                                  ),
+                                },
+                                {
+                                  title: "回复摘录",
+                                  dataIndex: "content_preview",
+                                  render: (v: string) => (
+                                    <span style={{ fontSize: 12, color: "var(--yp-color-text-secondary)" }}>{v || "-"}</span>
+                                  ),
+                                },
+                                {
+                                  title: "操作",
+                                  key: "act",
+                                  width: 110,
+                                  render: (_v, r) => (
+                                    <Button
+                                      type="link"
+                                      size="small"
+                                      icon={<ExternalLink size={13} />}
+                                      onClick={() => navigate(`/chat?session=${r.session_uid}`)}
+                                    >
+                                      回到会话
+                                    </Button>
+                                  ),
+                                },
+                              ]}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    ) : null}
+                  </Spin>
                 ),
               },
             ]}

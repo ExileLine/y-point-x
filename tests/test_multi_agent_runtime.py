@@ -5204,3 +5204,85 @@ def test_kb_multiformat_longdoc_pptx_xlsx_html_and_ocr_ingestion(monkeypatch):
                 client.delete(f"/api/v1/attachments/{uid}", headers=headers)
             if kb_uid:
                 client.delete(f"/api/v1/knowledge-bases/{kb_uid}", headers=headers)
+
+
+def test_runs_analytics_and_telemetry_status(monkeypatch):
+    """验证零额外容器内置运行分析看板 API（KPI/趋势/模型与Agent聚合/点踩回流）与 OTLP/Langfuse 配置推导。"""
+    from types import SimpleNamespace
+
+    from app.core.telemetry import get_telemetry_status, resolve_otlp_export_config
+
+    # 1. Langfuse 三件套自动推导 OTLP Traces 端点与 Basic Auth
+    resolved = resolve_otlp_export_config(
+        SimpleNamespace(
+            OTEL_SERVICE_NAME="y-point-x",
+            OTEL_EXPORTER_OTLP_ENDPOINT=None,
+            OTEL_EXPORTER_OTLP_HEADERS=None,
+            LANGFUSE_HOST="https://cloud.langfuse.com/",
+            LANGFUSE_PUBLIC_KEY="pk_test",
+            LANGFUSE_SECRET_KEY="sk_test",
+        )
+    )
+    assert resolved["backend"] == "langfuse"
+    assert resolved["endpoint"] == "https://cloud.langfuse.com/api/public/otel/v1/traces"
+    assert resolved["headers"]["Authorization"].startswith("Basic ")
+
+    # 2. 默认关闭遥测，零额外开销
+    default_status = get_telemetry_status()
+    assert default_status["enabled"] is False
+    assert default_status["backend"] == "disabled"
+
+    # 3. 端到端验证 /api/v1/runs/analytics 聚合运行与点踩回流
+    _force_demo_snapshot(monkeypatch)
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        sess_uid = ""
+        try:
+            sess_uid = client.post("/api/v1/sessions", headers=headers, json={"title": "内置观测分析测试"}).json()["data"]["session_uid"]
+            run_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_obs_1", "role": "user", "content": "请简要总结内置观测看板的能力"}],
+                    "forwardedProps": {
+                        "thinking_mode": "auto",
+                        "idempotency_key": f"obs_{sess_uid[-6:]}",
+                    },
+                },
+            )
+            assert run_resp.status_code == 200, run_resp.text
+
+            detail = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+            asst_msg = next(m for m in detail["messages"] if m["role"] == "assistant")
+            msg_uid = asst_msg["message_uid"]
+
+            fb_resp = client.put(
+                f"/api/v1/sessions/{sess_uid}/messages/{msg_uid}/feedback",
+                headers=headers,
+                json={
+                    "rating": "dislike",
+                    "tags": ["不够准确"],
+                    "reason": "缺少具体数据",
+                },
+            )
+            assert fb_resp.status_code == 200, fb_resp.text
+
+            analytics_resp = client.get("/api/v1/runs/analytics?days=7", headers=headers)
+            assert analytics_resp.status_code == 200, analytics_resp.text
+            data = analytics_resp.json()["data"]
+
+            overview = data["overview"]
+            assert overview["total_runs"] >= 1
+            assert overview["dislikes"] >= 1
+            assert len(data["daily_trend"]) >= 1
+            assert len(data["by_agent"]) >= 1
+            assert len(data["by_model"]) >= 1
+            assert any(
+                item["message_uid"] == msg_uid and "不够准确" in item["tags"] and item["reason"] == "缺少具体数据"
+                for item in data["recent_dislikes"]
+            )
+            assert data["telemetry"]["enabled"] is False
+        finally:
+            if sess_uid:
+                client.delete(f"/api/v1/sessions/{sess_uid}", headers=headers)

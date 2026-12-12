@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums import InterruptState, MessageRole, MessageVisibility, SessionState
+from app.core.telemetry import export_feedback_score_if_enabled
 from app.db.pagination import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, build_page_result, paginate_scalars
 from app.models.agents.agent_profile import AgentProfile
 from app.models.base import shanghai_now
@@ -463,6 +464,14 @@ async def update_message_feedback(
         }
 
     await db.commit()
+    if payload.rating in {"like", "dislike"}:
+        await export_feedback_score_if_enabled(
+            run_uid=msg.root_run_uid or msg.run_uid,
+            message_uid=msg.message_uid,
+            rating=payload.rating,
+            tags=list((msg.feedback_json or {}).get("tags") or []),
+            reason=(msg.feedback_json or {}).get("reason"),
+        )
     return {
         "message_uid": msg.message_uid,
         "feedback": msg.feedback_json,

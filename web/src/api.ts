@@ -1008,3 +1008,75 @@ export async function fetchSandboxAudits(params: {
   qs.set("page_size", String(params.page_size || 20));
   return request<PaginatedResult<SandboxAuditItem>>(`/api/v1/tools/sandbox/audits?${qs.toString()}`);
 }
+
+export interface RunsAnalyticsResult {
+  days: number;
+  overview: {
+    total_runs: number;
+    completed_runs: number;
+    failed_runs: number;
+    success_rate: number;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    avg_duration_ms: number;
+    p95_duration_ms: number;
+    avg_ttft_ms: number;
+    tool_calls_total: number;
+    tool_success_rate: number;
+    likes: number;
+    dislikes: number;
+    positive_rate: number;
+  };
+  daily_trend: Array<{
+    date: string;
+    runs: number;
+    failed: number;
+    total_tokens: number;
+  }>;
+  by_agent: Array<{
+    agent_name: string;
+    runs: number;
+    success_rate: number;
+    total_tokens: number;
+    avg_duration_ms: number;
+  }>;
+  by_model: Array<{
+    model_code: string;
+    display_name: string;
+    runs: number;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    avg_ttft_ms: number;
+    avg_duration_ms: number;
+  }>;
+  by_tool: Array<{
+    tool_name: string;
+    tool_source: string;
+    calls: number;
+    success_rate: number;
+    avg_duration_ms: number;
+  }>;
+  recent_dislikes: Array<{
+    message_uid: string;
+    session_uid: string;
+    run_uid: string | null;
+    tags: string[];
+    reason: string | null;
+    content_preview: string;
+    create_time: string | null;
+  }>;
+  telemetry: {
+    enabled: boolean;
+    active: boolean;
+    backend: string;
+    service_name: string;
+    endpoint: string | null;
+    note: string;
+  };
+}
+
+export async function fetchRunsAnalytics(days = 7): Promise<RunsAnalyticsResult> {
+  return request<RunsAnalyticsResult>(`/api/v1/runs/analytics?days=${days}`);
+}

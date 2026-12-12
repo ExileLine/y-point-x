@@ -168,6 +168,15 @@ class BaseConfig(BaseSettings):
     ATTACHMENT_MAX_FULL_CHARS: int = 500_000
     ATTACHMENT_OCR_ENABLED: bool = True
 
+    # 可选 OpenTelemetry / Langfuse 全链路观测导出（默认关闭，零额外开销）
+    OTEL_ENABLED: bool = False
+    OTEL_SERVICE_NAME: str = "y-point-x"
+    OTEL_EXPORTER_OTLP_ENDPOINT: Optional[str] = None
+    OTEL_EXPORTER_OTLP_HEADERS: Optional[str] = None
+    LANGFUSE_HOST: Optional[str] = None
+    LANGFUSE_PUBLIC_KEY: Optional[str] = None
+    LANGFUSE_SECRET_KEY: Optional[str] = None
+
     @field_validator("SANDBOX_ALLOWED_IMAGES", mode="before")
     @classmethod
     def _parse_sandbox_allowed_images(cls, value: Any) -> Any:

@@ -17,7 +17,7 @@ from app.models.admin import Admin
 from app.runtime.harness.artifact_toolset import resolve_artifact_file_path
 from app.runtime.events.event_bus import run_event_bus
 from app.services.artifacts.artifact_service import get_artifact_for_user
-from app.services.runs import run_service
+from app.services.runs import observability_service, run_service
 from app.services.runs.artifact_preview_service import build_artifact_preview
 
 router = APIRouter(tags=["运行与产物"])
@@ -45,6 +45,16 @@ async def list_runs(
             page_size=page_size,
         )
     )
+
+
+@router.get("/runs/analytics", summary="查询运行成本、延迟与反馈质量分析")
+async def get_runs_analytics(
+    days: int = Query(default=7, ge=1, le=90, description="统计时间窗口天数"),
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """聚合最近 N 天的运行成功率、Token 用量、P95 延迟、工具健康度、差评复盘与 OTel 状态。"""
+    return api_response(data=await observability_service.get_runs_analytics(db, admin.id, days=days))
 
 
 @router.get("/runs/{run_uid}/tree", summary="查询主/子 Run 树详情")
