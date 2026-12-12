@@ -2,6 +2,7 @@
 # @Author  : yangyuexiong
 # @File    : agent_factory.py
 
+import json
 from typing import Any
 
 from loguru import logger
@@ -11,6 +12,7 @@ from app.core.enums import ModelProviderType, PromptMergeStrategy, SkillLoadMode
 from app.core.security import decrypt_secret
 from app.db.session import AsyncSessionLocal
 from app.models.llm.model_provider import ModelProvider
+from app.services.resources.skill_package_service import load_skill_ypoint_config
 
 
 HARNESS_SYSTEM_RULES = (
@@ -62,22 +64,77 @@ def compose_system_instructions(
         skill_lines = ["【常驻技能指令】"]
         for s in always_skills:
             src_label = skill_source_labels.get(str(s.get("match_source") or ""), "常驻")
-            skill_lines.append(f"- [{src_label}] {s['name']} ({s['code']}): {s['instructions_markdown']}")
+            sk_uid = s.get("skill_uid") or ""
+            uid_part = f", skill_uid={sk_uid}" if sk_uid else ""
+            skill_lines.append(f"- [{src_label}] {s['name']} (code={s['code']}{uid_part}): {s['instructions_markdown']}")
+            pkg_files = [
+                str(m.get("path"))
+                for m in (s.get("package_manifest") or [])
+                if m.get("path") and str(m.get("path")).lower() != "skill.md"
+            ]
+            if pkg_files:
+                has_docx = any(p.lower().endswith(".docx") for p in pkg_files)
+                tools_hint = (
+                    "read_skill_file / run_skill_script / render_skill_document"
+                    if has_docx
+                    else "read_skill_file / run_skill_script"
+                )
+                skill_lines.append(f"  包内文件清单（可按需调用 {tools_hint} 访问）: {', '.join(pkg_files[:30])}")
+                render_part = (
+                    f'；渲染 Word 模板请调用 render_skill_document(skill_id="{sk_uid or s["code"]}", '
+                    'template_path="<assets/templates/...>", fields={...}, filename="<名称.docx>")'
+                    if has_docx
+                    else ""
+                )
+                skill_lines.append(
+                    f"  运行时工具映射：读取包内文件请调用 read_skill_file(skill_code=\"{s['code']}\", relative_path=\"<包内相对路径>\")；"
+                    f"执行脚本请调用 run_skill_script(skill_code=\"{s['code']}\", script_path=\"<scripts/...>\", arguments={{...}}){render_part}。"
+                )
+            if s.get("package_uri"):
+                yp_cfg = load_skill_ypoint_config(s.get("package_uri"))
+                if yp_cfg.get("scripts") or yp_cfg.get("templates"):
+                    compact_cfg = json.dumps(yp_cfg, ensure_ascii=False, separators=(",", ":"))
+                    if len(compact_cfg) > 12_000:
+                        compact_cfg = (
+                            compact_cfg[:12_000]
+                            + "...（已截断，完整定义请调用 read_skill_file 读取 y-point.yaml）"
+                        )
+                    skill_lines.append(
+                        "  脚本与模板契约（y-point.yaml，调用 run_skill_script 时请严格按 scripts.*.input_schema 传 arguments；"
+                        f"调用 render_skill_document 时使用 templates 对应路径）: {compact_cfg}"
+                    )
         sections.append("\n".join(skill_lines))
 
     on_demand_skills = [s for s in skills if s.get("load_mode") != SkillLoadMode.ALWAYS_INJECT]
     if on_demand_skills:
+        has_pkg_files = any(bool(s.get("package_manifest")) for s in skills)
+        has_docx_tpl = any(
+            str(m.get("path") or "").lower().endswith(".docx")
+            for s in skills
+            for m in (s.get("package_manifest") or [])
+        )
+        docx_hint = "；含 .docx 模板时可调用 render_skill_document 渲染生成可下载 Word 报告" if has_docx_tpl else ""
+        pkg_hint = (
+            "若技能附带包内资源，可在 load_skill 后按需调用 read_skill_file 读取 references/assets，"
+            f"或调用 run_skill_script 在沙箱执行 scripts/ 下脚本{docx_hint}。"
+            if has_pkg_files
+            else ""
+        )
         catalog_lines = [
             "【本轮候选按需技能目录】",
             "说明：以下技能仅为本轮可用候选集合，请结合用户真实任务自主决定是否需要调用 load_skill 工具读取完整操作指南；"
-            "若是简单问答或无需该领域专项规范，请直接回答而无需强制调用。",
+            f"若是简单问答或无需该领域专项规范，请直接回答而无需强制调用。{pkg_hint}",
         ]
         for s in on_demand_skills:
             src_label = skill_source_labels.get(str(s.get("match_source") or ""), "候选")
             reasons = s.get("match_reasons") or []
             reason_str = f" | 依据: {'; '.join(reasons)}" if reasons else ""
+            manifest = s.get("package_manifest") or []
+            pkg_str = f" | 含 {len(manifest)} 个包文件" if manifest else ""
+            sk_uid = s.get("skill_uid") or ""
+            uid_part = f", skill_uid={sk_uid}" if sk_uid else ""
             catalog_lines.append(
-                f"- [{src_label}] {s.get('name', s['code'])} (code={s['code']}): {s.get('description') or s['name']}{reason_str}"
+                f"- [{src_label}] {s.get('name', s['code'])} (code={s['code']}{uid_part}): {s.get('description') or s['name']}{pkg_str}{reason_str}"
             )
         sections.append("\n".join(catalog_lines))
 

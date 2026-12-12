@@ -46,6 +46,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   Sparkles,
   Square,
@@ -74,7 +75,6 @@ import {
 import {
   ApiError,
   createClientId,
-  downloadArtifactText,
   isEmbeddingModel,
   request,
   uploadAttachment,
@@ -102,6 +102,7 @@ import {
 } from "../api";
 import { BrandLogo } from "../components/BrandLogo";
 import { StatusBadge } from "../components/StatusBadge";
+import { ArtifactPreviewDrawer } from "../components/ArtifactPreviewDrawer";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 function formatDurationMs(ms: number | undefined): string {
@@ -1262,7 +1263,7 @@ export default function ChatPage() {
     attachments?: UploadedAttachment[];
   } | null>(null);
   const [live, setLive] = useState<LiveRunState>(createInitialLiveRunState);
-  const [previewArt, setPreviewArt] = useState<{ meta: ArtifactMeta; content: string } | null>(null);
+  const [previewArt, setPreviewArt] = useState<ArtifactMeta | null>(null);
   const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
   const [previewCitation, setPreviewCitation] = useState<KbCitationItem | null>(null);
   const [previewDocChunks, setPreviewDocChunks] = useState<KbChunkItem[]>([]);
@@ -1283,6 +1284,15 @@ export default function ChatPage() {
   // Composer "+" 扩展与真实附件上传状态
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [plusSubTab, setPlusSubTab] = useState<"skills" | "mcp" | "kb" | "tools" | null>(null);
+  const [plusSideSearch, setPlusSideSearch] = useState("");
+  const debouncedPlusSearch = useDebouncedValue(plusSideSearch, 250);
+  const [plusSideSearching, setPlusSideSearching] = useState(false);
+  const resourceHasMoreRef = useRef<{ skills: boolean; mcp: boolean; kb: boolean; tools: boolean }>({
+    skills: false,
+    mcp: false,
+    kb: false,
+    tools: false,
+  });
   const [uploadedAttachments, setUploadedAttachments] = useState<UploadedAttachment[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [composerDragOver, setComposerDragOver] = useState(false);
@@ -1293,6 +1303,8 @@ export default function ChatPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<ComponentRef<typeof Input.TextArea> | null>(null);
+  const activeSessionItemRef = useRef<HTMLDivElement | null>(null);
+  const initializedRef = useRef<boolean>(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1387,18 +1399,49 @@ export default function ChatPage() {
     [handleLoadMoreSessions, sessionsHasMore],
   );
 
-  const loadSessionDetail = useCallback(async (uid: string) => {
-    sessionReadyForTopLoadRef.current = false;
-    setLoadingSessionDetail(true);
-    try {
-      const detail = await request<SessionDetail>(`/api/v1/sessions/${uid}?message_limit=50`);
-      setSessionDetail(detail);
-      setSelectedAgentUid(detail.default_agent_uid);
-      return detail;
-    } finally {
-      setLoadingSessionDetail(false);
-    }
+  const ensureSessionInList = useCallback((detail: SessionDetail) => {
+    const summary: SessionItem = {
+      session_uid: detail.session_uid,
+      default_agent_uid: detail.default_agent_uid,
+      default_agent_name: detail.default_agent_name,
+      default_agent_code: detail.default_agent_code,
+      default_agent_is_default: detail.default_agent_is_default,
+      title: detail.title,
+      state: detail.state,
+      active_run_uid: detail.active_run_uid,
+      last_run_uid: detail.last_run_uid,
+      last_message_seq: detail.last_message_seq,
+      update_time: detail.update_time,
+    };
+    setSessions((prev) => {
+      const idx = prev.findIndex((s) => s.session_uid === summary.session_uid);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], ...summary };
+        return next;
+      }
+      return [summary, ...prev];
+    });
   }, []);
+
+  const loadSessionDetail = useCallback(
+    async (uid: string) => {
+      sessionReadyForTopLoadRef.current = false;
+      setLoadingSessionDetail(true);
+      try {
+        const detail = await request<SessionDetail>(`/api/v1/sessions/${uid}?message_limit=50`);
+        setSessionDetail(detail);
+        setSelectedAgentUid(detail.default_agent_uid);
+        if (!sessionAgentFilterRef.current && !appliedSessionSearchRef.current) {
+          ensureSessionInList(detail);
+        }
+        return detail;
+      } finally {
+        setLoadingSessionDetail(false);
+      }
+    },
+    [ensureSessionInList],
+  );
 
   useEffect(() => {
     const trimmed = debouncedSessionSearch.trim();
@@ -1473,16 +1516,28 @@ export default function ChatPage() {
         .then((r) => r.items)
         .catch(() => [] as ModelConfigItem[]),
       request<PaginatedResult<SkillSummaryItem>>("/api/v1/skills?page=1&page_size=100")
-        .then((r) => r.items)
+        .then((r) => {
+          resourceHasMoreRef.current.skills = Boolean(r.has_more);
+          return r.items;
+        })
         .catch(() => [] as SkillSummaryItem[]),
       request<PaginatedResult<McpSummaryItem>>("/api/v1/mcp-servers?page=1&page_size=100")
-        .then((r) => r.items)
+        .then((r) => {
+          resourceHasMoreRef.current.mcp = Boolean(r.has_more);
+          return r.items;
+        })
         .catch(() => [] as McpSummaryItem[]),
       request<PaginatedResult<KbSummaryItem>>("/api/v1/knowledge-bases?page=1&page_size=100")
-        .then((r) => r.items)
+        .then((r) => {
+          resourceHasMoreRef.current.kb = Boolean(r.has_more);
+          return r.items;
+        })
         .catch(() => [] as KbSummaryItem[]),
       request<PaginatedResult<ToolSummaryItem>>("/api/v1/tools?page=1&page_size=100")
-        .then((r) => r.items)
+        .then((r) => {
+          resourceHasMoreRef.current.tools = Boolean(r.has_more);
+          return r.items;
+        })
         .catch(() => [] as ToolSummaryItem[]),
     ])
       .then(async ([agentList, sessList, modelList, skillList, mcpList, kbList, toolList]) => {
@@ -1502,11 +1557,31 @@ export default function ChatPage() {
           setSelectedModelUid(defAgent.model_uid);
         }
         const fromQuery = initialSessionParamRef.current;
-        const initialUid = fromQuery || sessList[0]?.session_uid || null;
-        if (initialUid) {
-          setCurrentSessionUid(initialUid);
-          const detail = await loadSessionDetail(initialUid);
-          if (detail.active_run_uid && active) {
+        let targetUid = fromQuery || sessList[0]?.session_uid || null;
+        if (targetUid) {
+          setCurrentSessionUid(targetUid);
+          let detail: SessionDetail | null = null;
+          try {
+            detail = await loadSessionDetail(targetUid);
+          } catch (err) {
+            if (fromQuery && err instanceof ApiError && err.status === 404) {
+              message.warning("该运行所属会话已被删除，已切换到最近会话");
+              const fallbackUid = sessList[0]?.session_uid || null;
+              targetUid = fallbackUid;
+              setCurrentSessionUid(fallbackUid);
+              if (fallbackUid) {
+                setSearchParams({ session: fallbackUid }, { replace: true });
+                detail = await loadSessionDetail(fallbackUid);
+              } else {
+                setSearchParams({}, { replace: true });
+                setSessionDetail(null);
+              }
+            } else {
+              throw err;
+            }
+          }
+          if (detail?.active_run_uid && targetUid && active) {
+            const activeTargetUid = targetUid;
             setLive((prev) => ({ ...prev, runUid: detail.active_run_uid, status: "streaming" }));
             abortRef.current?.abort();
             const ctrl = new AbortController();
@@ -1519,14 +1594,16 @@ export default function ChatPage() {
                 setLive((prev) => reduceAgUiEvent(prev, ev, evId));
               },
             })
-              .then(() => loadSessionDetail(initialUid))
+              .then(() => loadSessionDetail(activeTargetUid))
               .catch(() => {
                 // 忽略主动中止
               });
           }
         }
+        initializedRef.current = true;
       })
       .catch((err) => {
+        initializedRef.current = true;
         if (active) {
           message.error(err instanceof ApiError ? err.message : "初始化对话工作台失败");
         }
@@ -1538,7 +1615,95 @@ export default function ChatPage() {
         window.speechSynthesis.cancel();
       }
     };
-  }, [loadSessionDetail, loadSessions, message]);
+  }, [loadSessionDetail, loadSessions, message, setSearchParams]);
+
+  // 响应 URL ?session= 参数变化（例如浏览器前进/后退或站内跳转回到指定会话）
+  const urlSessionUid = searchParams.get("session");
+  useEffect(() => {
+    if (!initializedRef.current || !urlSessionUid || urlSessionUid === currentSessionUid) {
+      return;
+    }
+    if (sessionAgentFilterRef.current) {
+      setSessionAgentFilter(undefined);
+      sessionAgentFilterRef.current = undefined;
+    }
+    if (appliedSessionSearchRef.current) {
+      setSessionSearch("");
+      appliedSessionSearchRef.current = "";
+    }
+    setCurrentSessionUid(urlSessionUid);
+    void loadSessionDetail(urlSessionUid).catch((err) => {
+      message.error(err instanceof ApiError ? err.message : "加载目标会话失败");
+    });
+  }, [currentSessionUid, loadSessionDetail, message, urlSessionUid]);
+
+  // 切换或定位会话时，自动将左侧高亮项滚入可视区
+  useEffect(() => {
+    if (!currentSessionUid) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      activeSessionItemRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [currentSessionUid, sessions.length]);
+
+  // "+" 菜单二级列表数据超过 100 条时，输入搜索词自动触发后端检索补全
+  useEffect(() => {
+    const q = debouncedPlusSearch.trim();
+    if (!plusMenuOpen || !plusSubTab || !q || !resourceHasMoreRef.current[plusSubTab]) {
+      return;
+    }
+    let cancelled = false;
+    setPlusSideSearching(true);
+    const encoded = encodeURIComponent(q);
+    const task =
+      plusSubTab === "skills"
+        ? request<PaginatedResult<SkillSummaryItem>>(`/api/v1/skills?page=1&page_size=100&q=${encoded}`).then((r) => {
+            if (cancelled) return;
+            setSkills((prev) => {
+              const seen = new Set(prev.map((x) => x.skill_uid));
+              const extra = r.items.filter((x) => x.is_enabled && !seen.has(x.skill_uid));
+              return extra.length ? [...prev, ...extra] : prev;
+            });
+          })
+        : plusSubTab === "mcp"
+          ? request<PaginatedResult<McpSummaryItem>>(`/api/v1/mcp-servers?page=1&page_size=100&q=${encoded}`).then((r) => {
+              if (cancelled) return;
+              setMcpServers((prev) => {
+                const seen = new Set(prev.map((x) => x.mcp_uid));
+                const extra = r.items.filter((x) => x.is_enabled && !seen.has(x.mcp_uid));
+                return extra.length ? [...prev, ...extra] : prev;
+              });
+            })
+          : plusSubTab === "kb"
+            ? request<PaginatedResult<KbSummaryItem>>(`/api/v1/knowledge-bases?page=1&page_size=100&q=${encoded}`).then((r) => {
+                if (cancelled) return;
+                setKbs((prev) => {
+                  const seen = new Set(prev.map((x) => x.kb_uid));
+                  const extra = r.items.filter((x) => x.is_enabled && !seen.has(x.kb_uid));
+                  return extra.length ? [...prev, ...extra] : prev;
+                });
+              })
+            : request<PaginatedResult<ToolSummaryItem>>(`/api/v1/tools?page=1&page_size=100&q=${encoded}`).then((r) => {
+                if (cancelled) return;
+                setCustomTools((prev) => {
+                  const seen = new Set(prev.map((x) => x.tool_uid));
+                  const extra = r.items.filter((x) => x.is_enabled && !x.is_builtin && !seen.has(x.tool_uid));
+                  return extra.length ? [...prev, ...extra] : prev;
+                });
+              });
+    void task
+      .catch(() => {
+        // 忽略远端补全异常，保留本地筛选结果
+      })
+      .finally(() => {
+        if (!cancelled) setPlusSideSearching(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedPlusSearch, plusMenuOpen, plusSubTab]);
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = scrollRef.current;
@@ -1897,13 +2062,8 @@ export default function ChatPage() {
     }
   };
 
-  const handleOpenArtifact = async (meta: ArtifactMeta) => {
-    try {
-      const content = await downloadArtifactText(meta.artifact_uid);
-      setPreviewArt({ meta, content });
-    } catch (err) {
-      message.error(err instanceof ApiError ? err.message : "读取产物失败");
-    }
+  const handleOpenArtifact = (meta: ArtifactMeta) => {
+    setPreviewArt(meta);
   };
 
   const handleFeedbackSaved = useCallback((messageUid: string, feedback: MessageFeedback | null) => {
@@ -2077,13 +2237,53 @@ export default function ChatPage() {
     selectedKbUids.length > 0 ||
     selectedToolUids.length > 0;
 
+  const switchPlusSubTab = (tab: "skills" | "mcp" | "kb" | "tools" | null) => {
+    setPlusSubTab((cur) => {
+      if (cur !== tab) {
+        setPlusSideSearch("");
+      }
+      return tab;
+    });
+  };
+
+  const normalizedPlusSearch = plusSideSearch.trim().toLowerCase();
+  const filteredPlusSkills = useMemo(() => {
+    if (!normalizedPlusSearch) return skills;
+    return skills.filter((s) =>
+      `${s.name} ${s.code} ${s.description || ""}`.toLowerCase().includes(normalizedPlusSearch),
+    );
+  }, [normalizedPlusSearch, skills]);
+
+  const filteredPlusMcps = useMemo(() => {
+    if (!normalizedPlusSearch) return mcpServers;
+    return mcpServers.filter((m) =>
+      `${m.name} ${m.code} ${m.transport_type || ""}`.toLowerCase().includes(normalizedPlusSearch),
+    );
+  }, [mcpServers, normalizedPlusSearch]);
+
+  const filteredPlusKbs = useMemo(() => {
+    if (!normalizedPlusSearch) return kbs;
+    return kbs.filter((k) =>
+      `${k.name} ${k.code} ${k.description || ""}`.toLowerCase().includes(normalizedPlusSearch),
+    );
+  }, [kbs, normalizedPlusSearch]);
+
+  const filteredPlusTools = useMemo(() => {
+    if (!normalizedPlusSearch) return customTools;
+    return customTools.filter((t) =>
+      `${t.name} ${t.code} ${t.description || ""} ${t.execution_type || ""} ${(t.tags_json || []).join(" ")}`
+        .toLowerCase()
+        .includes(normalizedPlusSearch),
+    );
+  }, [customTools, normalizedPlusSearch]);
+
   const plusPopoverContent = (
     <div className="yp-plus-menu">
       <div className="yp-plus-menu-main">
         <button
           type="button"
           className="yp-plus-menu-item"
-          onMouseEnter={() => setPlusSubTab(null)}
+          onMouseEnter={() => switchPlusSubTab(null)}
           onClick={() => {
             fileInputRef.current?.click();
           }}
@@ -2100,7 +2300,7 @@ export default function ChatPage() {
         <button
           type="button"
           className="yp-plus-menu-item"
-          onMouseEnter={() => setPlusSubTab(null)}
+          onMouseEnter={() => switchPlusSubTab(null)}
           onClick={() => {
             imageInputRef.current?.click();
           }}
@@ -2117,8 +2317,8 @@ export default function ChatPage() {
         <button
           type="button"
           className={`yp-plus-menu-item${plusSubTab === "skills" ? " active" : ""}`}
-          onMouseEnter={() => setPlusSubTab("skills")}
-          onClick={() => setPlusSubTab((cur) => (cur === "skills" ? null : "skills"))}
+          onMouseEnter={() => switchPlusSubTab("skills")}
+          onClick={() => switchPlusSubTab(plusSubTab === "skills" ? null : "skills")}
         >
           <Space size={10}>
             <Sparkles size={15} />
@@ -2135,8 +2335,8 @@ export default function ChatPage() {
         <button
           type="button"
           className={`yp-plus-menu-item${plusSubTab === "mcp" ? " active" : ""}`}
-          onMouseEnter={() => setPlusSubTab("mcp")}
-          onClick={() => setPlusSubTab((cur) => (cur === "mcp" ? null : "mcp"))}
+          onMouseEnter={() => switchPlusSubTab("mcp")}
+          onClick={() => switchPlusSubTab(plusSubTab === "mcp" ? null : "mcp")}
         >
           <Space size={10}>
             <Plug size={15} />
@@ -2153,8 +2353,8 @@ export default function ChatPage() {
         <button
           type="button"
           className={`yp-plus-menu-item${plusSubTab === "kb" ? " active" : ""}`}
-          onMouseEnter={() => setPlusSubTab("kb")}
-          onClick={() => setPlusSubTab((cur) => (cur === "kb" ? null : "kb"))}
+          onMouseEnter={() => switchPlusSubTab("kb")}
+          onClick={() => switchPlusSubTab(plusSubTab === "kb" ? null : "kb")}
         >
           <Space size={10}>
             <Database size={15} />
@@ -2171,8 +2371,8 @@ export default function ChatPage() {
         <button
           type="button"
           className={`yp-plus-menu-item${plusSubTab === "tools" ? " active" : ""}`}
-          onMouseEnter={() => setPlusSubTab("tools")}
-          onClick={() => setPlusSubTab((cur) => (cur === "tools" ? null : "tools"))}
+          onMouseEnter={() => switchPlusSubTab("tools")}
+          onClick={() => switchPlusSubTab(plusSubTab === "tools" ? null : "tools")}
         >
           <Space size={10}>
             <Wrench size={15} />
@@ -2189,100 +2389,115 @@ export default function ChatPage() {
 
       {plusSubTab ? (
         <div className="yp-plus-menu-side">
-          {plusSubTab === "skills" ? (
-            <>
-              <div className="yp-plus-side-title">
-                <span>技能 Skills</span>
-                <span className="yp-mono">{selectedSkillUids.length}/{skills.length}</span>
-              </div>
-              <div className="yp-plus-side-list">
-                {skills.length === 0 ? (
-                  <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>暂无已启用技能</span>
-                ) : (
-                  skills.map((s) => (
-                    <Checkbox
-                      key={s.skill_uid}
-                      checked={selectedSkillUids.includes(s.skill_uid)}
-                      onChange={() => toggleSelection(selectedSkillUids, s.skill_uid, setSelectedSkillUids)}
-                    >
-                      <span style={{ fontSize: 12 }}>{s.name}</span>
-                    </Checkbox>
-                  ))
-                )}
-              </div>
-            </>
-          ) : plusSubTab === "mcp" ? (
-            <>
-              <div className="yp-plus-side-title">
-                <span>连接器 MCP</span>
-                <span className="yp-mono">{selectedMcpUids.length}/{mcpServers.length}</span>
-              </div>
-              <div className="yp-plus-side-list">
-                {mcpServers.length === 0 ? (
-                  <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>暂无已启用 MCP 连接器</span>
-                ) : (
-                  mcpServers.map((m) => (
-                    <Checkbox
-                      key={m.mcp_uid}
-                      checked={selectedMcpUids.includes(m.mcp_uid)}
-                      onChange={() => toggleSelection(selectedMcpUids, m.mcp_uid, setSelectedMcpUids)}
-                    >
-                      <span style={{ fontSize: 12 }}>{m.name}</span>
-                    </Checkbox>
-                  ))
-                )}
-              </div>
-            </>
-          ) : plusSubTab === "kb" ? (
-            <>
-              <div className="yp-plus-side-title">
-                <span>知识库 RAG</span>
-                <span className="yp-mono">{selectedKbUids.length}/{kbs.length}</span>
-              </div>
-              <div className="yp-plus-side-list">
-                {kbs.length === 0 ? (
-                  <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>暂无已启用知识库</span>
-                ) : (
-                  kbs.map((k) => (
-                    <Checkbox
-                      key={k.kb_uid}
-                      checked={selectedKbUids.includes(k.kb_uid)}
-                      onChange={() => toggleSelection(selectedKbUids, k.kb_uid, setSelectedKbUids)}
-                    >
-                      <span style={{ fontSize: 12 }}>{k.name}</span>
-                    </Checkbox>
-                  ))
-                )}
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="yp-plus-side-title">
-                <span>自定义工具 Tools</span>
-                <span className="yp-mono">{selectedToolUids.length}/{customTools.length}</span>
-              </div>
-              <div className="yp-plus-side-list">
-                {customTools.length === 0 ? (
-                  <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>暂无已启用自定义工具</span>
-                ) : (
-                  customTools.map((t) => (
-                    <Checkbox
-                      key={t.tool_uid}
-                      checked={selectedToolUids.includes(t.tool_uid)}
-                      onChange={() => toggleSelection(selectedToolUids, t.tool_uid, setSelectedToolUids)}
-                    >
-                      <span style={{ fontSize: 12 }}>
-                        {t.name}{" "}
-                        <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
-                          [{t.execution_type === "python_script" ? "py" : t.execution_type === "shell_script" ? "sh" : "http"}]
-                        </span>
-                      </span>
-                    </Checkbox>
-                  ))
-                )}
-              </div>
-            </>
-          )}
+          <div className="yp-plus-side-title">
+            <span>
+              {plusSubTab === "skills"
+                ? "技能 Skills"
+                : plusSubTab === "mcp"
+                  ? "连接器 MCP"
+                  : plusSubTab === "kb"
+                    ? "知识库 RAG"
+                    : "自定义工具 Tools"}
+            </span>
+            <span className="yp-mono">
+              {plusSubTab === "skills"
+                ? `${selectedSkillUids.length}/${normalizedPlusSearch ? filteredPlusSkills.length : skills.length}`
+                : plusSubTab === "mcp"
+                  ? `${selectedMcpUids.length}/${normalizedPlusSearch ? filteredPlusMcps.length : mcpServers.length}`
+                  : plusSubTab === "kb"
+                    ? `${selectedKbUids.length}/${normalizedPlusSearch ? filteredPlusKbs.length : kbs.length}`
+                    : `${selectedToolUids.length}/${normalizedPlusSearch ? filteredPlusTools.length : customTools.length}`}
+            </span>
+          </div>
+          <div className="yp-plus-side-search">
+            <Input
+              size="small"
+              allowClear
+              prefix={<Search size={12} style={{ color: "var(--yp-color-text-muted)" }} />}
+              suffix={plusSideSearching ? <Spin size="small" /> : null}
+              placeholder={
+                plusSubTab === "skills"
+                  ? "搜索技能名称 / 编码"
+                  : plusSubTab === "mcp"
+                    ? "搜索 MCP 名称 / 编码"
+                    : plusSubTab === "kb"
+                      ? "搜索知识库名称 / 编码"
+                      : "搜索工具名称 / 编码 / 标签"
+              }
+              value={plusSideSearch}
+              onChange={(e) => setPlusSideSearch(e.target.value)}
+            />
+          </div>
+          <div className="yp-plus-side-list">
+            {plusSubTab === "skills" ? (
+              filteredPlusSkills.length === 0 ? (
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  {normalizedPlusSearch ? "无匹配技能" : "暂无已启用技能"}
+                </span>
+              ) : (
+                filteredPlusSkills.map((s) => (
+                  <Checkbox
+                    key={s.skill_uid}
+                    checked={selectedSkillUids.includes(s.skill_uid)}
+                    onChange={() => toggleSelection(selectedSkillUids, s.skill_uid, setSelectedSkillUids)}
+                  >
+                    <span style={{ fontSize: 12 }}>{s.name}</span>
+                  </Checkbox>
+                ))
+              )
+            ) : plusSubTab === "mcp" ? (
+              filteredPlusMcps.length === 0 ? (
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  {normalizedPlusSearch ? "无匹配 MCP 连接器" : "暂无已启用 MCP 连接器"}
+                </span>
+              ) : (
+                filteredPlusMcps.map((m) => (
+                  <Checkbox
+                    key={m.mcp_uid}
+                    checked={selectedMcpUids.includes(m.mcp_uid)}
+                    onChange={() => toggleSelection(selectedMcpUids, m.mcp_uid, setSelectedMcpUids)}
+                  >
+                    <span style={{ fontSize: 12 }}>{m.name}</span>
+                  </Checkbox>
+                ))
+              )
+            ) : plusSubTab === "kb" ? (
+              filteredPlusKbs.length === 0 ? (
+                <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                  {normalizedPlusSearch ? "无匹配知识库" : "暂无已启用知识库"}
+                </span>
+              ) : (
+                filteredPlusKbs.map((k) => (
+                  <Checkbox
+                    key={k.kb_uid}
+                    checked={selectedKbUids.includes(k.kb_uid)}
+                    onChange={() => toggleSelection(selectedKbUids, k.kb_uid, setSelectedKbUids)}
+                  >
+                    <span style={{ fontSize: 12 }}>{k.name}</span>
+                  </Checkbox>
+                ))
+              )
+            ) : filteredPlusTools.length === 0 ? (
+              <span style={{ fontSize: 12, color: "var(--yp-color-text-muted)" }}>
+                {normalizedPlusSearch ? "无匹配自定义工具" : "暂无已启用自定义工具"}
+              </span>
+            ) : (
+              filteredPlusTools.map((t) => (
+                <Checkbox
+                  key={t.tool_uid}
+                  checked={selectedToolUids.includes(t.tool_uid)}
+                  onChange={() => toggleSelection(selectedToolUids, t.tool_uid, setSelectedToolUids)}
+                >
+                  <span style={{ fontSize: 12 }}>
+                    {t.name}{" "}
+                    <span className="yp-mono" style={{ fontSize: 11, color: "var(--yp-color-text-muted)" }}>
+                      [{t.execution_type === "python_script" ? "py" : t.execution_type === "shell_script" ? "sh" : "http"}]
+                    </span>
+                  </span>
+                </Checkbox>
+              ))
+            )}
+          </div>
         </div>
       ) : null}
     </div>
@@ -2344,6 +2559,7 @@ export default function ChatPage() {
             return (
               <div
                 key={s.session_uid}
+                ref={s.session_uid === currentSessionUid ? activeSessionItemRef : undefined}
                 className={`yp-session-item${s.session_uid === currentSessionUid ? " active" : ""}`}
                 onClick={() => {
                   if (!isEditing) {
@@ -3135,7 +3351,10 @@ export default function ChatPage() {
                   open={plusMenuOpen}
                   onOpenChange={(v) => {
                     setPlusMenuOpen(v);
-                    if (!v) setPlusSubTab(null);
+                    if (!v) {
+                      setPlusSubTab(null);
+                      setPlusSideSearch("");
+                    }
                   }}
                   content={plusPopoverContent}
                 >
@@ -3223,22 +3442,7 @@ export default function ChatPage() {
         ) : null}
       </Modal>
 
-      <Drawer
-        title={previewArt?.meta.name || "产物预览"}
-        open={Boolean(previewArt)}
-        onClose={() => setPreviewArt(null)}
-        width={640}
-      >
-        {previewArt ? (
-          previewArt.meta.kind === "html" ? (
-            <iframe className="yp-iframe-sandbox" sandbox="" srcDoc={previewArt.content} title={previewArt.meta.name} />
-          ) : (
-            <div className="yp-markdown">
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>{previewArt.content}</ReactMarkdown>
-            </div>
-          )
-        ) : null}
-      </Drawer>
+      <ArtifactPreviewDrawer artifact={previewArt} onClose={() => setPreviewArt(null)} />
 
       <Drawer
         title="运行检查（Run Inspector）"

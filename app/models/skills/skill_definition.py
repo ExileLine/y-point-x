@@ -2,7 +2,9 @@
 # @Author  : yangyuexiong
 # @File    : skill_definition.py
 
-from sqlalchemy import BigInteger, Boolean, Index, JSON, String, Text, text
+from typing import Any
+
+from sqlalchemy import BigInteger, Boolean, Index, JSON, String, Text, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import SkillState
@@ -38,5 +40,19 @@ class SkillDefinition(CustomBaseModel):
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
     instructions_markdown: Mapped[str | None] = mapped_column(Text, nullable=True, comment="轻量级技能指令正文")
     package_uri: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="技能包存储 URI")
+    package_manifest_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="技能包内文件清单元数据",
+    )
+    scripts_require_approval: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=true(),
+        comment="执行技能包内脚本是否默认需要人工审批",
+    )
     tags_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, comment="技能标签")
     owner_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="创建者 ID")

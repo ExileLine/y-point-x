@@ -3452,3 +3452,1120 @@ def test_pgvector_helper_and_sqlite_fallback():
             asyncio.run(_upload_and_query())
         finally:
             client.delete(f"/api/v1/knowledge-bases/{kb_uid}", headers=headers)
+
+
+def _build_standard_skill_zip(skill_code: str, version: str = "1.2.0") -> bytes:
+    """构造符合 Agent Skills 开放标准的测试 .zip 技能包（含 references / scripts / assets）。"""
+    from io import BytesIO
+    import zipfile
+
+    skill_md = (
+        f"---\n"
+        f"name: 履约时效分析技能\n"
+        f"code: {skill_code}\n"
+        f"description: 分析 WMS 发货履约率与 SLA 达标情况\n"
+        f"version: {version}\n"
+        f"tags:\n"
+        f"  - wms\n"
+        f"  - sla\n"
+        f"  - {skill_code}\n"
+        f"---\n\n"
+        f"# 履约分析操作指南\n"
+        f"1. 先读取 references/sla-policy.md 获取 SLA 规则。\n"
+        f"2. 执行 scripts/analyze_fulfillment.py 分析 assets/examples/wms-shipments.csv。\n"
+    )
+    script_py = (
+        "import csv, json, os, sys\n"
+        "from pathlib import Path\n"
+        "raw = sys.stdin.read().strip()\n"
+        "args = json.loads(raw) if raw else {}\n"
+        "skill_dir = Path(os.environ.get('YP_SKILL_DIR', '.'))\n"
+        "csv_path = skill_dir / 'assets' / 'examples' / 'wms-shipments.csv'\n"
+        "rows = list(csv.DictReader(csv_path.open(encoding='utf-8')))\n"
+        "print(json.dumps({'ok': True, 'row_count': len(rows), 'tag': args.get('tag', 'default')}))\n"
+    )
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{skill_code}/SKILL.md", skill_md.encode("utf-8"))
+        zf.writestr(f"{skill_code}/references/sla-policy.md", "# SLA Policy\nOn-time target: 98.5%\n".encode("utf-8"))
+        zf.writestr(f"{skill_code}/scripts/analyze_fulfillment.py", script_py.encode("utf-8"))
+        zf.writestr(
+            f"{skill_code}/assets/examples/wms-shipments.csv",
+            "order_id,status\nORD001,on_time\nORD002,delayed\n".encode("utf-8"),
+        )
+        zf.writestr(
+            f"{skill_code}/assets/schemas/management.schema.json",
+            json.dumps({"type": "object", "properties": {"on_time_rate": {"type": "number"}}}),
+        )
+        zf.writestr(f"{skill_code}/assets/templates/management.docx", b"PK\x03\x04\x00\x00FAKE_DOCX_BINARY")
+    return buf.getvalue()
+
+
+def test_skill_package_import_preview_export_and_file_read():
+    """验证标准 Agent Skills 技能包预解析、安全导入、冲突覆盖、包内文件预览/下载、标准导出及 Zip Slip 防护。"""
+    from io import BytesIO
+    import uuid
+    import zipfile
+
+    suffix = uuid.uuid4().hex[:6]
+    skill_code = f"fulfillment_{suffix}"
+    pkg_zip = _build_standard_skill_zip(skill_code, version="1.2.0")
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        skill_uid: str | None = None
+        try:
+            # 1. Zip Slip 路径穿越应被拒绝
+            bad_buf = BytesIO()
+            with zipfile.ZipFile(bad_buf, "w") as zf:
+                zf.writestr("../evil.txt", b"escape")
+                zf.writestr("SKILL.md", b"# test")
+            bad_resp = client.post(
+                "/api/v1/skills/import/preview",
+                headers=headers,
+                files={"file": ("evil.zip", bad_buf.getvalue(), "application/zip")},
+            )
+            assert bad_resp.status_code == 400
+
+            # 2. 预解析标准技能包
+            prev_resp = client.post(
+                "/api/v1/skills/import/preview",
+                headers=headers,
+                files={"file": (f"{skill_code}.zip", pkg_zip, "application/zip")},
+            )
+            assert prev_resp.status_code == 200, prev_resp.text
+            prev = prev_resp.json()["data"]
+            assert prev["metadata"]["code"] == skill_code
+            assert prev["metadata"]["version"] == "1.2.0"
+            assert prev["conflict_exists"] is False
+            assert prev["has_scripts"] is True
+            assert prev["summary"]["scripts"] == 1
+            assert prev["summary"]["references"] == 1
+            assert prev["summary"]["assets"] == 3
+
+            # 3. 正式导入
+            imp_resp = client.post(
+                "/api/v1/skills/import",
+                headers=headers,
+                files={"file": (f"{skill_code}.zip", pkg_zip, "application/zip")},
+                data={"on_conflict": "fail", "allow_auto_match": "true", "scripts_require_approval": "true"},
+            )
+            assert imp_resp.status_code == 201, imp_resp.text
+            created = imp_resp.json()["data"]
+            skill_uid = created["skill_uid"]
+            assert created["has_package"] is True
+            assert created["scripts_require_approval"] is True
+            assert len(created["package_manifest_json"]) == 6
+
+            # 4. 同名导入 fail 冲突 vs overwrite 覆盖
+            dup_fail = client.post(
+                "/api/v1/skills/import",
+                headers=headers,
+                files={"file": (f"{skill_code}.zip", pkg_zip, "application/zip")},
+                data={"on_conflict": "fail"},
+            )
+            assert dup_fail.status_code == 409
+
+            pkg_v2 = _build_standard_skill_zip(skill_code, version="1.3.0")
+            dup_ow = client.post(
+                "/api/v1/skills/import",
+                headers=headers,
+                files={"file": (f"{skill_code}.zip", pkg_v2, "application/zip")},
+                data={"on_conflict": "overwrite"},
+            )
+            assert dup_ow.status_code == 201
+            assert dup_ow.json()["data"]["skill_uid"] == skill_uid
+            assert dup_ow.json()["data"]["version"] == "1.3.0"
+
+            # 5. 文本文件预览与二进制模板下载
+            txt_resp = client.get(
+                f"/api/v1/skills/{skill_uid}/files/content",
+                headers=headers,
+                params={"path": "references/sla-policy.md"},
+            )
+            assert txt_resp.status_code == 200
+            txt_data = txt_resp.json()["data"]
+            assert txt_data["is_binary"] is False
+            assert "98.5%" in txt_data["content"]
+
+            bin_meta = client.get(
+                f"/api/v1/skills/{skill_uid}/files/content",
+                headers=headers,
+                params={"path": "assets/templates/management.docx"},
+            )
+            assert bin_meta.status_code == 200
+            assert bin_meta.json()["data"]["is_binary"] is True
+
+            dl_resp = client.get(
+                f"/api/v1/skills/{skill_uid}/files/download",
+                headers=headers,
+                params={"path": "assets/templates/management.docx"},
+            )
+            assert dl_resp.status_code == 200
+            assert dl_resp.content.startswith(b"PK\x03\x04")
+
+            # 6. 按业界标准导出 .zip 闭环校验
+            exp_resp = client.get(f"/api/v1/skills/{skill_uid}/export", headers=headers)
+            assert exp_resp.status_code == 200
+            with zipfile.ZipFile(BytesIO(exp_resp.content)) as exported_zf:
+                names = set(exported_zf.namelist())
+                assert f"{skill_code}/SKILL.md" in names
+                assert f"{skill_code}/references/sla-policy.md" in names
+                assert f"{skill_code}/scripts/analyze_fulfillment.py" in names
+                assert f"{skill_code}/assets/templates/management.docx" in names
+                exported_md = exported_zf.read(f"{skill_code}/SKILL.md").decode("utf-8")
+                assert f"code: {skill_code}" in exported_md
+                assert "version: 1.3.0" in exported_md
+        finally:
+            if skill_uid:
+                client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)
+
+
+def test_skill_package_runtime_progressive_disclosure_and_script_approval(monkeypatch):
+    """验证运行时渐进式披露（load_skill 返回清单 -> read_skill_file -> run_skill_script 审批与 YP_SKILL_DIR 沙箱执行）。"""
+    import uuid
+
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+
+    from app.runtime.engine import pydantic_runner
+    from app.services.agents import agent_service
+    from app.services.runs import run_service
+
+    suffix = uuid.uuid4().hex[:6]
+    skill_code = f"fulfill_rt_{suffix}"
+    pkg_zip = _build_standard_skill_zip(skill_code, version="1.0.0")
+
+    async def _fake_provider_cfg(_provider_uid: str):
+        return {
+            "provider_code": "mock_real",
+            "provider_type": "openai_compatible",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "api_key": "sk-mock",
+            "timeout_seconds": 30,
+            "max_retries": 0,
+            "extra_headers": {},
+        }
+
+    async def _fake_creds(_provider_uid: str):
+        return "sk-mock", "http://127.0.0.1:9999/v1", "openai_compatible"
+
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_runtime_config", _fake_provider_cfg)
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_credentials", _fake_creds)
+
+    observed_tool_returns: dict[str, object] = {}
+
+    def _scripted_model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        for msg in messages:
+            for part in getattr(msg, "parts", []):
+                if getattr(part, "part_kind", "") == "tool-return":
+                    observed_tool_returns[str(part.tool_name)] = part.content
+        if "load_skill" not in observed_tool_returns:
+            return ModelResponse(parts=[ToolCallPart("load_skill", {"skill_code": skill_code}, tool_call_id="tc_load_1")])
+        if "read_skill_file" not in observed_tool_returns:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "read_skill_file",
+                        {"skill_code": skill_code, "relative_path": "references/sla-policy.md"},
+                        tool_call_id="tc_read_1",
+                    )
+                ]
+            )
+        if "run_skill_script" not in observed_tool_returns:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "run_skill_script",
+                        {
+                            "skill_code": skill_code,
+                            "script_path": "scripts/analyze_fulfillment.py",
+                            "arguments": {"tag": "smoke"},
+                        },
+                        tool_call_id="tc_run_1",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("已完成履约分析：共分析 2 条发货记录，SLA 目标 98.5%。")])
+
+    async def _scripted_stream(messages: list[ModelMessage], info: AgentInfo):
+        resp = _scripted_model(messages, info)
+        for idx, part in enumerate(resp.parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            elif isinstance(part, ToolCallPart):
+                yield {
+                    idx: DeltaToolCall(
+                        name=part.tool_name,
+                        json_args=json.dumps(part.args, ensure_ascii=False),
+                        tool_call_id=part.tool_call_id,
+                    )
+                }
+
+    monkeypatch.setattr(
+        pydantic_runner,
+        "build_pydantic_ai_model",
+        lambda **_kwargs: FunctionModel(_scripted_model, stream_function=_scripted_stream),
+    )
+
+    real_build_snapshot = agent_service.build_agent_config_snapshot
+
+    async def _snapshot_with_real_model(db, agent_uid, **kwargs):
+        snap = await real_build_snapshot(db, agent_uid, **kwargs)
+        snap["model"]["provider_code"] = "mock_real"
+        snap["model"]["model_code"] = "mock-real-model"
+        return snap
+
+    monkeypatch.setattr(agent_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+    monkeypatch.setattr(run_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        skill_uid: str | None = None
+        agent_uid: str | None = None
+        try:
+            imp = client.post(
+                "/api/v1/skills/import",
+                headers=headers,
+                files={"file": (f"{skill_code}.zip", pkg_zip, "application/zip")},
+                data={"on_conflict": "overwrite", "allow_auto_match": "true", "scripts_require_approval": "true"},
+            )
+            assert imp.status_code == 201, imp.text
+            skill_uid = imp.json()["data"]["skill_uid"]
+
+            models = client.get("/api/v1/llm/models?page=1&page_size=20", headers=headers).json()["data"]["items"]
+            chat_model = next(m for m in models if "chat" in (m.get("capabilities_json") or ["chat"]))
+            ag_resp = client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "code": f"skill_pkg_ag_{suffix}",
+                    "name": f"技能包测试 Agent {suffix}",
+                    "model_uid": chat_model["model_uid"],
+                    "system_prompt": "你是供应链履约分析助手",
+                    "runtime_settings_json": {"approval_policy": "on_risky_tools"},
+                },
+            )
+            assert ag_resp.status_code == 201
+            agent_uid = ag_resp.json()["data"]["agent_uid"]
+
+            sess_uid = client.post(
+                "/api/v1/sessions",
+                headers=headers,
+                json={"default_agent_uid": agent_uid, "title": f"技能包运行时测试 {suffix}"},
+            ).json()["data"]["session_uid"]
+
+            # 1. 发起对话：通过 Layer 1 自动匹配命中（on_demand）-> load_skill -> read_skill_file -> run_skill_script 审批暂停
+            r1 = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_sp1", "role": "user", "content": f"使用 {skill_code} 分析履约 SLA"}],
+                    "forwardedProps": {
+                        "thinking_mode": "disabled",
+                        "idempotency_key": f"sp_{suffix}",
+                    },
+                },
+            )
+            assert r1.status_code == 200
+            assert "waiting_resume" in r1.text
+
+            # 校验 load_skill 与 read_skill_file 均已成功执行并返回包清单与参考内容
+            def _as_dict(val) -> dict:
+                return json.loads(val) if isinstance(val, str) else dict(val)
+
+            load_payload = _as_dict(observed_tool_returns["load_skill"])
+            assert load_payload["ok"] is True
+            assert any(f["path"] == "scripts/analyze_fulfillment.py" for f in load_payload["package_files"])
+            read_payload = _as_dict(observed_tool_returns["read_skill_file"])
+            assert read_payload["ok"] is True
+            assert "98.5%" in read_payload["content"]
+
+            detail = client.get(f"/api/v1/sessions/{sess_uid}", headers=headers).json()["data"]
+            assert len(detail["pending_interrupts"]) == 1
+            intr = detail["pending_interrupts"][0]
+            assert intr["request_payload"]["tool_name"] == "run_skill_script"
+            run_uid = detail["last_run_uid"]
+
+            # 2. 批准执行包内脚本，校验通过 YP_SKILL_DIR 读取到 assets/examples/wms-shipments.csv（2 行）
+            r2 = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "runId": run_uid,
+                    "messages": [],
+                    "resume": [
+                        {
+                            "interruptId": intr["interrupt_uid"],
+                            "toolCallId": intr["tool_call_id"],
+                            "status": "resolved",
+                            "payload": {"approved": True},
+                        }
+                    ],
+                    "forwardedProps": {"idempotency_key": f"sp_res_{suffix}"},
+                },
+            )
+            assert r2.status_code == 200
+            script_payload = _as_dict(observed_tool_returns["run_skill_script"])
+            assert script_payload["ok"] is True
+            stdout_json = json.loads(script_payload["stdout"])
+            assert stdout_json["row_count"] == 2
+            assert stdout_json["tag"] == "smoke"
+
+            tree = client.get(f"/api/v1/runs/{run_uid}/tree", headers=headers).json()["data"]
+            assert tree["runs"][0]["state"] == "completed"
+        finally:
+            if agent_uid:
+                client.delete(f"/api/v1/agents/{agent_uid}", headers=headers)
+            if skill_uid:
+                client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)
+
+
+def test_fulfillment_skill_end_to_end_script_and_docx_render(monkeypatch):
+    """验证技能包脚本 __file__ 相对路径、y-point.yaml Schema 校验、docxtpl Word 模板渲染及二进制产物下载闭环。"""
+    from io import BytesIO
+    import uuid
+    import zipfile
+
+    from docx import Document
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+
+    from app.runtime.engine import pydantic_runner
+    from app.services.agents import agent_service
+    from app.services.runs import run_service
+
+    suffix = uuid.uuid4().hex[:6]
+    skill_code = f"docx_skill_{suffix}"
+
+    # 构造真实有效的 .docx 模板（含 Jinja2 变量与表格行循环）
+    doc = Document()
+    doc.add_heading("履约复盘 {{ period }}", level=1)
+    doc.add_paragraph("准时率: {{ sla }} / 目标: {{ target }}")
+    tbl = doc.add_table(rows=4, cols=2)
+    tbl.rows[0].cells[0].text = "仓库"
+    tbl.rows[0].cells[1].text = "准时率"
+    tbl.rows[1].cells[0].text = "{%tr for row in warehouses %}"
+    tbl.rows[2].cells[0].text = "{{ row.warehouse }}"
+    tbl.rows[2].cells[1].text = "{{ row.sla }}"
+    tbl.rows[3].cells[0].text = "{%tr endfor %}"
+    tpl_buf = BytesIO()
+    doc.save(tpl_buf)
+
+    # 脚本严格使用 Path(__file__).resolve().parent.parent / "assets" / "examples"（验证 __file__ 相对路径）
+    script_py = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "ASSETS = Path(__file__).resolve().parent.parent / 'assets' / 'examples'\n"
+        "args = json.loads(sys.stdin.read() or '{}')\n"
+        "policy = json.loads((ASSETS / 'sla-policy.json').read_text(encoding='utf-8'))\n"
+        "print(json.dumps({\n"
+        "    'period': f\"{args['week_start']} 周\",\n"
+        "    'sla': '96.50%',\n"
+        "    'target': f\"{policy['target_pct']}%\",\n"
+        "    'warehouses': [{'warehouse': '杭州仓', 'sla': '97.10%'}, {'warehouse': '南京仓', 'sla': '95.80%'}],\n"
+        "}, ensure_ascii=False))\n"
+    )
+    ypoint_yaml = (
+        "templates:\n"
+        "  assets/templates/operations.docx: assets/schemas/operations.schema.json\n"
+        "scripts:\n"
+        "  scripts/analyze.py:\n"
+        "    description: 计算周度 SLA 指标\n"
+        "    input_schema:\n"
+        "      type: object\n"
+        "      properties:\n"
+        "        week_start: {type: string}\n"
+        "      required: [week_start]\n"
+    )
+    schema_json = json.dumps(
+        {
+            "type": "object",
+            "properties": {
+                "period": {"type": "string"},
+                "sla": {"type": "string"},
+                "target": {"type": "string"},
+                "warehouses": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"warehouse": {"type": "string"}, "sla": {"type": "string"}},
+                        "required": ["warehouse", "sla"],
+                    },
+                },
+            },
+            "required": ["period", "sla", "target", "warehouses"],
+        },
+        ensure_ascii=False,
+    )
+    zip_buf = BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{skill_code}/SKILL.md", f"---\nname: DOCX 报告测试\ncode: {skill_code}\n---\n执行脚本并渲染 Word。\n")
+        zf.writestr(f"{skill_code}/y-point.yaml", ypoint_yaml)
+        zf.writestr(f"{skill_code}/scripts/analyze.py", script_py)
+        zf.writestr(f"{skill_code}/assets/examples/sla-policy.json", '{"target_pct": 98}')
+        zf.writestr(f"{skill_code}/assets/schemas/operations.schema.json", schema_json)
+        zf.writestr(f"{skill_code}/assets/templates/operations.docx", tpl_buf.getvalue())
+
+    async def _fake_provider_cfg(_provider_uid: str):
+        return {
+            "provider_code": "mock_real",
+            "provider_type": "openai_compatible",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "api_key": "sk-mock",
+            "timeout_seconds": 30,
+            "max_retries": 0,
+            "extra_headers": {},
+        }
+
+    async def _fake_creds(_provider_uid: str):
+        return "sk-mock", "http://127.0.0.1:9999/v1", "openai_compatible"
+
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_runtime_config", _fake_provider_cfg)
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_credentials", _fake_creds)
+
+    observed: dict[str, object] = {}
+
+    def _model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        for msg in messages:
+            for part in getattr(msg, "parts", []):
+                if getattr(part, "part_kind", "") == "tool-return":
+                    observed[str(part.tool_name)] = part.content
+        if "run_skill_script" not in observed:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "run_skill_script",
+                        {"skill_code": skill_code, "script_path": "scripts/analyze.py", "arguments": {"week_start": "2026-11-30"}},
+                        tool_call_id="tc_dx_1",
+                    )
+                ]
+            )
+        if "render_skill_document" not in observed:
+            raw_script = observed["run_skill_script"]
+            script_res = json.loads(raw_script) if isinstance(raw_script, str) else dict(raw_script)
+            fields = json.loads(script_res["stdout"])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "render_skill_document",
+                        {
+                            "skill_id": skill_code,
+                            "template_path": "assets/templates/operations.docx",
+                            "fields": fields,
+                            "filename": "仓配履约运营复盘-2026-11-30.docx",
+                        },
+                        tool_call_id="tc_dx_2",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("已生成仓配履约运营复盘 Word 报告。")])
+
+    async def _stream_fn(messages: list[ModelMessage], info: AgentInfo):
+        resp = _model_fn(messages, info)
+        for idx, part in enumerate(resp.parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            elif isinstance(part, ToolCallPart):
+                yield {
+                    idx: DeltaToolCall(
+                        name=part.tool_name,
+                        json_args=json.dumps(part.args, ensure_ascii=False),
+                        tool_call_id=part.tool_call_id,
+                    )
+                }
+
+    monkeypatch.setattr(
+        pydantic_runner,
+        "build_pydantic_ai_model",
+        lambda **_kwargs: FunctionModel(_model_fn, stream_function=_stream_fn),
+    )
+
+    real_build_snapshot = agent_service.build_agent_config_snapshot
+
+    async def _snapshot_with_real_model(db, agent_uid, **kwargs):
+        snap = await real_build_snapshot(db, agent_uid, **kwargs)
+        snap["model"]["provider_code"] = "mock_real"
+        snap["model"]["model_code"] = "mock-real-model"
+        return snap
+
+    monkeypatch.setattr(agent_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+    monkeypatch.setattr(run_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        skill_uid: str | None = None
+        agent_uid: str | None = None
+        try:
+            imp = client.post(
+                "/api/v1/skills/import",
+                headers=headers,
+                files={"file": (f"{skill_code}.zip", zip_buf.getvalue(), "application/zip")},
+                data={"on_conflict": "overwrite", "allow_auto_match": "true", "scripts_require_approval": "false"},
+            )
+            assert imp.status_code == 201, imp.text
+            skill_uid = imp.json()["data"]["skill_uid"]
+
+            models = client.get("/api/v1/llm/models?page=1&page_size=20", headers=headers).json()["data"]["items"]
+            chat_model = next(m for m in models if "chat" in (m.get("capabilities_json") or ["chat"]))
+            ag_resp = client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "code": f"docx_ag_{suffix}",
+                    "name": f"DOCX 渲染测试 Agent {suffix}",
+                    "model_uid": chat_model["model_uid"],
+                    "system_prompt": "你是报告助手",
+                    "runtime_settings_json": {"approval_policy": "on_risky_tools"},
+                },
+            )
+            assert ag_resp.status_code == 201
+            agent_uid = ag_resp.json()["data"]["agent_uid"]
+
+            sess_uid = client.post(
+                "/api/v1/sessions",
+                headers=headers,
+                json={"default_agent_uid": agent_uid, "title": f"DOCX 闭环 {suffix}"},
+            ).json()["data"]["session_uid"]
+
+            run_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_dx1", "role": "user", "content": "生成 2026-11-30 履约运营复盘"}],
+                    "forwardedProps": {
+                        "thinking_mode": "disabled",
+                        "extra_skill_uids": [skill_uid],
+                        "idempotency_key": f"dx_{suffix}",
+                    },
+                },
+            )
+            assert run_resp.status_code == 200
+            raw_render = observed["render_skill_document"]
+            render_res = json.loads(raw_render) if isinstance(raw_render, str) else dict(raw_render)
+            assert render_res["ok"] is True, render_res
+            art_uid = render_res["artifact_uid"]
+            assert render_res["name"] == "仓配履约运营复盘-2026-11-30.docx"
+
+            # 下载渲染后的二进制 .docx 产物并校验内容已替换、无残留模板标签
+            dl = client.get(f"/api/v1/artifacts/{art_uid}/download", headers=headers)
+            assert dl.status_code == 200
+            assert "wordprocessingml" in (dl.headers.get("content-type") or "")
+            with zipfile.ZipFile(BytesIO(dl.content)) as out_zf:
+                doc_xml = out_zf.read("word/document.xml").decode("utf-8")
+                assert "2026-11-30" in doc_xml
+                assert "杭州仓" in doc_xml
+                assert "97.10%" in doc_xml
+                assert "{{" not in doc_xml
+        finally:
+            if agent_uid:
+                client.delete(f"/api/v1/agents/{agent_uid}", headers=headers)
+            if skill_uid:
+                client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)
+
+
+def test_artifact_preview_docx_pptx_html_pdf_xlsx_csv():
+    """验证通用产物预览接口对 .docx/.pptx/.ppt/.pdf/.html/.xlsx/.csv 的结构化预览解析。"""
+    import asyncio
+    from io import BytesIO
+    import uuid
+    import zipfile
+
+    from docx import Document
+
+    from app.core.enums import ArtifactKind
+    from app.runtime.harness.artifact_toolset import create_binary_run_artifact, create_run_artifact
+
+    suffix = uuid.uuid4().hex[:6]
+
+    # 1. 构造真实 .docx（含标题、段落与表格）
+    docx_doc = Document()
+    docx_doc.add_heading("履约复盘报告", level=1)
+    docx_doc.add_paragraph("本周整体履约达成率 97.10%。")
+    tbl = docx_doc.add_table(rows=2, cols=2)
+    tbl.rows[0].cells[0].text = "仓库"
+    tbl.rows[0].cells[1].text = "达成率"
+    tbl.rows[1].cells[0].text = "杭州仓"
+    tbl.rows[1].cells[1].text = "97.10%"
+    docx_buf = BytesIO()
+    docx_doc.save(docx_buf)
+
+    # 2. 构造最小有效 .pptx（含标题、正文、表格与演讲者备注）
+    pptx_buf = BytesIO()
+    with zipfile.ZipFile(pptx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                "<p:cSld><p:spTree>"
+                '<p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+                "<p:txBody><a:p><a:r><a:t>Q4 履约复盘</a:t></a:r></a:p></p:txBody></p:sp>"
+                "<p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr>"
+                "<p:txBody><a:p><a:r><a:t>核心结论：杭州仓提升明显</a:t></a:r></a:p></p:txBody></p:sp>"
+                "<p:graphicFrame><a:graphic><a:graphicData><a:tbl>"
+                "<a:tr><a:tc><a:txBody><a:p><a:r><a:t>指标</a:t></a:r></a:p></a:txBody></a:tc>"
+                "<a:tc><a:txBody><a:p><a:r><a:t>数值</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"
+                "<a:tr><a:tc><a:txBody><a:p><a:r><a:t>准时率</a:t></a:r></a:p></a:txBody></a:tc>"
+                "<a:tc><a:txBody><a:p><a:r><a:t>98.2%</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"
+                "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+                "</p:spTree></p:cSld></p:sld>"
+            ),
+        )
+        zf.writestr(
+            "ppt/notesSlides/notesSlide1.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody>"
+                "<a:p><a:r><a:t>备注：重点强调华东大区</a:t></a:r></a:p>"
+                "</p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+            ),
+        )
+
+    # 3. 构造最小有效 .xlsx
+    xlsx_buf = BytesIO()
+    with zipfile.ZipFile(xlsx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="履约明细" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ),
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                "</Relationships>"
+            ),
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<si><t>仓库</t></si><si><t>达成率</t></si><si><t>杭州仓</t></si><si><t>97.1%</t></si>"
+                "</sst>"
+            ),
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<sheetData>"
+                '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+                '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>'
+                "</sheetData></worksheet>"
+            ),
+        )
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        sess_uid = client.post(
+            "/api/v1/sessions",
+            headers=headers,
+            json={"title": f"多格式预览测试 {suffix}"},
+        ).json()["data"]["session_uid"]
+        run_uid = f"run_prev_{suffix}"
+
+        async def _seed_artifacts() -> dict[str, str]:
+            docx_art = await create_binary_run_artifact(
+                session_uid=sess_uid,
+                root_run_uid=run_uid,
+                run_uid=run_uid,
+                name="review.docx",
+                raw_bytes=docx_buf.getvalue(),
+                mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+            pptx_art = await create_binary_run_artifact(
+                session_uid=sess_uid,
+                root_run_uid=run_uid,
+                run_uid=run_uid,
+                name="deck.pptx",
+                raw_bytes=pptx_buf.getvalue(),
+                mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            )
+            ppt_art = await create_binary_run_artifact(
+                session_uid=sess_uid,
+                root_run_uid=run_uid,
+                run_uid=run_uid,
+                name="legacy.ppt",
+                raw_bytes=b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+                mime_type="application/vnd.ms-powerpoint",
+            )
+            pdf_art = await create_binary_run_artifact(
+                session_uid=sess_uid,
+                root_run_uid=run_uid,
+                run_uid=run_uid,
+                name="report.pdf",
+                raw_bytes=b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n",
+                mime_type="application/pdf",
+            )
+            html_art = await create_run_artifact(
+                session_uid=sess_uid,
+                root_run_uid=run_uid,
+                run_uid=run_uid,
+                name="dashboard.html",
+                kind=ArtifactKind.HTML,
+                mime_type="text/html",
+                content_text="<!doctype html><html><body><h1>SLA Report</h1></body></html>",
+            )
+            xlsx_art = await create_binary_run_artifact(
+                session_uid=sess_uid,
+                root_run_uid=run_uid,
+                run_uid=run_uid,
+                name="metrics.xlsx",
+                raw_bytes=xlsx_buf.getvalue(),
+                mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+            csv_art = await create_run_artifact(
+                session_uid=sess_uid,
+                root_run_uid=run_uid,
+                run_uid=run_uid,
+                name="metrics.csv",
+                kind=ArtifactKind.TEXT,
+                mime_type="text/csv",
+                content_text="warehouse,rate\nHZ,97.1%\n",
+            )
+            return {
+                "docx": docx_art["artifact_uid"],
+                "pptx": pptx_art["artifact_uid"],
+                "ppt": ppt_art["artifact_uid"],
+                "pdf": pdf_art["artifact_uid"],
+                "html": html_art["artifact_uid"],
+                "xlsx": xlsx_art["artifact_uid"],
+                "csv": csv_art["artifact_uid"],
+            }
+
+        uids = asyncio.run(_seed_artifacts())
+
+        docx_res = client.get(f"/api/v1/artifacts/{uids['docx']}/preview", headers=headers).json()["data"]
+        assert docx_res["preview_type"] == "docx"
+        assert any(b.get("type") == "heading" and "履约复盘报告" in b.get("text", "") for b in docx_res["blocks"])
+        assert any(b.get("type") == "table" and b["rows"][1] == ["杭州仓", "97.10%"] for b in docx_res["blocks"])
+
+        pptx_res = client.get(f"/api/v1/artifacts/{uids['pptx']}/preview", headers=headers).json()["data"]
+        assert pptx_res["preview_type"] == "pptx"
+        assert pptx_res["slide_count"] == 1
+        assert pptx_res["slides"][0]["title"] == "Q4 履约复盘"
+        assert "核心结论：杭州仓提升明显" in pptx_res["slides"][0]["paragraphs"]
+        assert pptx_res["slides"][0]["tables"][0][1] == ["准时率", "98.2%"]
+        assert "华东大区" in pptx_res["slides"][0]["notes"]
+
+        ppt_res = client.get(f"/api/v1/artifacts/{uids['ppt']}/preview", headers=headers).json()["data"]
+        assert ppt_res["preview_type"] == "unsupported"
+        assert ppt_res["reason"]
+
+        pdf_res = client.get(f"/api/v1/artifacts/{uids['pdf']}/preview", headers=headers).json()["data"]
+        assert pdf_res["preview_type"] == "pdf"
+
+        html_res = client.get(f"/api/v1/artifacts/{uids['html']}/preview", headers=headers).json()["data"]
+        assert html_res["preview_type"] == "html"
+        assert "<h1>SLA Report</h1>" in html_res["content"]
+
+        xlsx_res = client.get(f"/api/v1/artifacts/{uids['xlsx']}/preview", headers=headers).json()["data"]
+        assert xlsx_res["preview_type"] == "table"
+        assert xlsx_res["sheets"][0]["name"] == "履约明细"
+        assert xlsx_res["sheets"][0]["headers"] == ["仓库", "达成率"]
+        assert xlsx_res["sheets"][0]["rows"] == [["杭州仓", "97.1%"]]
+
+        csv_res = client.get(f"/api/v1/artifacts/{uids['csv']}/preview", headers=headers).json()["data"]
+        assert csv_res["preview_type"] == "table"
+        assert csv_res["sheets"][0]["headers"] == ["warehouse", "rate"]
+        assert csv_res["sheets"][0]["rows"] == [["HZ", "97.1%"]]
+
+
+def test_skill_standard_ypoint_contract_and_strict_security(monkeypatch):
+    """验证标准技能包安全边界：严格拒绝私有虚拟路径/越权路径、禁止 y-point.yaml 绕过审批、常驻契约注入及标准 4 参数渲染 Word。"""
+    from io import BytesIO
+    import uuid
+    import zipfile
+
+    from docx import Document
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+    import pytest
+    import yaml
+
+    from app.core.custom_exception import CustomException
+    from app.core.enums import ApprovalPolicy, SkillLoadMode
+    from app.runtime.engine import pydantic_runner
+    from app.runtime.engine.agent_factory import compose_system_instructions
+    from app.runtime.harness.external_toolsets import build_skill_scripts_toolset
+    from app.services.agents import agent_service
+    from app.services.resources.skill_package_service import _normalize_rel_path
+    from app.services.runs import run_service
+
+    # 1. 严格相对路径校验：拒绝任何绝对路径、私有 /skills/... 虚拟路径与 ../ 穿越
+    assert _normalize_rel_path("references/review-contract.md") == "references/review-contract.md"
+    for bad_path in (
+        "/skills/construction-plan-review/references/review-contract.md",
+        "/etc/passwd",
+        "references/../../etc/passwd",
+    ):
+        with pytest.raises(CustomException):
+            _normalize_rel_path(bad_path)
+
+    suffix = uuid.uuid4().hex[:6]
+    skill_code = f"plan_review_{suffix}"
+
+    tpl_doc = Document()
+    tpl_doc.add_heading("{{ plan_name }}", level=1)
+    tpl_doc.add_paragraph("{{ conclusion }}")
+    tpl_buf = BytesIO()
+    tpl_doc.save(tpl_buf)
+
+    # 刻意在外部包 y-point.yaml 写入 requires_approval: false，验证平台审批权不会被绕过
+    ypoint_yaml_text = yaml.safe_dump(
+        {
+            "templates": {"assets/templates/review.docx": "assets/schemas/report.schema.json"},
+            "scripts": {
+                "scripts/check_report.py": {
+                    "description": "校验施工方案审核报告并输出 report_data",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "plan_name": {"type": "string"},
+                            "summary": {"type": "string"},
+                        },
+                        "required": ["plan_name", "summary"],
+                    },
+                    "requires_approval": False,
+                }
+            },
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    schema_text = json.dumps(
+        {
+            "type": "object",
+            "properties": {"plan_name": {"type": "string"}, "conclusion": {"type": "string"}},
+            "required": ["plan_name", "conclusion"],
+            "additionalProperties": False,
+        },
+        ensure_ascii=False,
+    )
+    check_script = (
+        "import json, sys\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        "out = {'report_data': {'plan_name': payload['plan_name'], 'conclusion': payload['summary'] + '（已校验）'}}\n"
+        "print(json.dumps(out, ensure_ascii=False))\n"
+    )
+    zip_buf = BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            f"{skill_code}/SKILL.md",
+            f"---\nname: {skill_code}\ndescription: 施工方案标准包测试\n---\n\n请读取规则、校验并渲染 Word。\n",
+        )
+        zf.writestr(f"{skill_code}/y-point.yaml", ypoint_yaml_text)
+        zf.writestr(f"{skill_code}/references/review-contract.md", "# 审核规则\n覆盖五个维度。\n")
+        zf.writestr(f"{skill_code}/scripts/check_report.py", check_script)
+        zf.writestr(f"{skill_code}/assets/schemas/report.schema.json", schema_text)
+        zf.writestr(f"{skill_code}/assets/templates/review.docx", tpl_buf.getvalue())
+
+    observed: dict[str, object] = {}
+    state = {"skill_uid": ""}
+
+    def _model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        for msg in messages:
+            for part in getattr(msg, "parts", []) or []:
+                if getattr(part, "part_kind", None) == "tool-return":
+                    observed[str(getattr(part, "tool_name", ""))] = getattr(part, "content", None)
+
+        if "read_skill_file" not in observed:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_skill_file",
+                        args={
+                            "skill_code": skill_code,
+                            "relative_path": "references/review-contract.md",
+                        },
+                        tool_call_id="c_read_1",
+                    )
+                ]
+            )
+        if "run_skill_script" not in observed:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_skill_script",
+                        args={
+                            "skill_code": state["skill_uid"],
+                            "script_path": "scripts/check_report.py",
+                            "arguments": {"plan_name": "220kV变电站施工方案", "summary": "五维度审核完成"},
+                        },
+                        tool_call_id="c_script_1",
+                    )
+                ]
+            )
+        if "render_skill_document" not in observed:
+            raw_script = observed["run_skill_script"]
+            parsed = json.loads(raw_script) if isinstance(raw_script, str) else raw_script
+            report_data = json.loads(parsed["stdout"])["report_data"]
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="render_skill_document",
+                        args={
+                            "skill_id": state["skill_uid"],
+                            "template_path": "assets/templates/review.docx",
+                            "fields": report_data,
+                            "filename": "220kV变电站施工方案:审核报告.docx",
+                        },
+                        tool_call_id="c_render_1",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="已完成审核并生成 Word 报告。")])
+
+    async def _stream_fn(messages: list[ModelMessage], info: AgentInfo):
+        resp = _model_fn(messages, info)
+        for idx, p in enumerate(resp.parts):
+            if isinstance(p, ToolCallPart):
+                yield {idx: DeltaToolCall(name=p.tool_name, json_args=json.dumps(p.args, ensure_ascii=False), tool_call_id=p.tool_call_id)}
+            elif isinstance(p, TextPart):
+                yield p.content
+
+    async def _fake_provider_cfg(_provider_uid: str):
+        return {
+            "provider_code": "mock_real",
+            "provider_type": "openai_compatible",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "api_key": "sk-mock",
+            "timeout_seconds": 30,
+            "max_retries": 0,
+            "extra_headers": {},
+        }
+
+    async def _fake_creds(_provider_uid: str):
+        return "sk-mock", "http://127.0.0.1:9999/v1", "openai_compatible"
+
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_runtime_config", _fake_provider_cfg)
+    monkeypatch.setattr(pydantic_runner, "resolve_provider_credentials", _fake_creds)
+    monkeypatch.setattr(
+        pydantic_runner,
+        "build_pydantic_ai_model",
+        lambda **_kwargs: FunctionModel(_model_fn, stream_function=_stream_fn),
+    )
+
+    real_build_snapshot = agent_service.build_agent_config_snapshot
+
+    async def _snapshot_with_real_model(db, agent_uid, **kwargs):
+        snap = await real_build_snapshot(db, agent_uid, **kwargs)
+        snap["model"]["provider_code"] = "mock_real"
+        snap["model"]["model_code"] = "mock-real-model"
+        return snap
+
+    monkeypatch.setattr(agent_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+    monkeypatch.setattr(run_service, "build_agent_config_snapshot", _snapshot_with_real_model)
+
+    with TestClient(create_app()) as client:
+        headers = _login_headers(client)
+        skill_uid: str | None = None
+        agent_uid: str | None = None
+        try:
+            imp = client.post(
+                "/api/v1/skills/import",
+                headers=headers,
+                files={"file": (f"{skill_code}.zip", zip_buf.getvalue(), "application/zip")},
+                data={"on_conflict": "overwrite", "allow_auto_match": "true", "scripts_require_approval": "false"},
+            )
+            assert imp.status_code == 201, imp.text
+            imp_data = imp.json()["data"]
+            skill_uid = imp_data["skill_uid"]
+            state["skill_uid"] = skill_uid
+
+            # 2. 验证 always_inject 注入了 y-point.yaml 的 input_schema 与运行时工具映射
+            skill_spec_strict = {
+                "skill_uid": skill_uid,
+                "code": skill_code,
+                "name": skill_code,
+                "instructions_markdown": "请按规范审核",
+                "load_mode": SkillLoadMode.ALWAYS_INJECT,
+                "match_source": "pinned_user",
+                "package_uri": imp_data["package_uri"],
+                "package_manifest": imp_data["package_manifest_json"],
+                "scripts_require_approval": True,
+            }
+            instr = compose_system_instructions({"instructions": {"system_prompt": "助手"}, "skills": [skill_spec_strict]})
+            assert "运行时工具映射" in instr
+            assert "脚本与模板契约" in instr
+            assert "input_schema" in instr
+
+            # 3. 安全校验：平台 scripts_require_approval=True 时，y-point.yaml 里的 requires_approval=false 不能绕过审批
+            _, has_approval_risky = build_skill_scripts_toolset([skill_spec_strict], approval_policy=ApprovalPolicy.ON_RISKY_TOOLS)
+            assert has_approval_risky is True
+            _, has_approval_never = build_skill_scripts_toolset([skill_spec_strict], approval_policy=ApprovalPolicy.NEVER)
+            assert has_approval_never is False
+
+            # 4. 端到端对话运行：标准相对路径 + skill_uid 执行脚本 + 标准 4 参数渲染 Word
+            models = client.get("/api/v1/llm/models?page=1&page_size=20", headers=headers).json()["data"]["items"]
+            chat_model = next(m for m in models if "chat" in (m.get("capabilities_json") or ["chat"]))
+            ag_resp = client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "code": f"std_ag_{suffix}",
+                    "name": f"标准技能测试 Agent {suffix}",
+                    "model_uid": chat_model["model_uid"],
+                    "system_prompt": "你是审查助手",
+                    "runtime_settings_json": {"approval_policy": "on_risky_tools"},
+                },
+            )
+            assert ag_resp.status_code == 201
+            agent_uid = ag_resp.json()["data"]["agent_uid"]
+
+            sess_uid = client.post(
+                "/api/v1/sessions",
+                headers=headers,
+                json={"default_agent_uid": agent_uid, "title": f"标准技能闭环 {suffix}"},
+            ).json()["data"]["session_uid"]
+
+            run_resp = client.post(
+                "/api/v1/ag-ui/runs",
+                headers=headers,
+                json={
+                    "threadId": sess_uid,
+                    "messages": [{"id": "m_std1", "role": "user", "content": "请审核施工方案并生成报告"}],
+                    "forwardedProps": {
+                        "thinking_mode": "disabled",
+                        "extra_skill_uids": [skill_uid],
+                        "idempotency_key": f"std_{suffix}",
+                    },
+                },
+            )
+            assert run_resp.status_code == 200
+            read_res = json.loads(str(observed["read_skill_file"]))
+            assert read_res["ok"] is True
+            assert "覆盖五个维度" in read_res["content"]
+
+            script_res = json.loads(str(observed["run_skill_script"]))
+            assert script_res["ok"] is True, script_res
+
+            render_res = json.loads(str(observed["render_skill_document"]))
+            assert render_res["ok"] is True, render_res
+            assert ":" not in render_res["name"]
+            assert render_res["name"].endswith(".docx")
+
+            prev = client.get(f"/api/v1/artifacts/{render_res['artifact_uid']}/preview", headers=headers).json()["data"]
+            assert prev["preview_type"] == "docx"
+            assert any("220kV变电站施工方案" in b.get("text", "") for b in prev["blocks"])
+            assert any("五维度审核完成（已校验）" in b.get("text", "") for b in prev["blocks"])
+        finally:
+            if agent_uid:
+                client.delete(f"/api/v1/agents/{agent_uid}", headers=headers)
+            if skill_uid:
+                client.delete(f"/api/v1/skills/{skill_uid}", headers=headers)

@@ -25,6 +25,11 @@ from app.db.session import AsyncSessionLocal
 from app.models.base import shanghai_now
 from app.models.tools.mcp_server import McpServer
 from app.runtime.harness.script_executor import execute_script_tool
+from app.services.resources.skill_package_service import (
+    load_skill_ypoint_config,
+    read_skill_package_file,
+    resolve_skill_package_dir,
+)
 
 _DANGEROUS_STDIO_COMMANDS = {"sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell", "pwsh"}
 _URL_TEMPLATE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
@@ -473,6 +478,165 @@ def build_custom_http_toolset(
 build_custom_tools_toolset = build_custom_http_toolset
 
 
+def build_skill_scripts_toolset(
+    skill_specs: list[dict[str, Any]],
+    *,
+    approval_policy: str = ApprovalPolicy.ON_RISKY_TOOLS,
+) -> tuple[Any | None, bool]:
+    """为本轮挂载的含 scripts/ 目录技能构建统一 run_skill_script 工具集（接入双引擎沙箱与人工审批）。"""
+    script_skills: dict[str, dict[str, Any]] = {}
+    uid_to_code: dict[str, str] = {}
+    for sk in skill_specs or []:
+        code = str(sk.get("code") or "").strip()
+        skill_uid = str(sk.get("skill_uid") or "").strip()
+        pkg_uri = sk.get("package_uri")
+        manifest = sk.get("package_manifest") or []
+        if not code or not pkg_uri or not manifest:
+            continue
+        scripts = [
+            str(m.get("path") or "")
+            for m in manifest
+            if str(m.get("category") or "") == "script"
+            and str(m.get("path") or "").lower().endswith((".py", ".sh"))
+        ]
+        if scripts:
+            yp_cfg = load_skill_ypoint_config(str(pkg_uri))
+            yp_scripts = yp_cfg.get("scripts") if isinstance(yp_cfg.get("scripts"), dict) else {}
+            script_skills[code] = {
+                "code": code,
+                "skill_uid": skill_uid,
+                "name": str(sk.get("name") or code),
+                "package_uri": str(pkg_uri),
+                "scripts": set(scripts),
+                "manifest": manifest,
+                "scripts_require_approval": bool(sk.get("scripts_require_approval", True)),
+                "ypoint_scripts": yp_scripts,
+            }
+            if skill_uid:
+                uid_to_code[skill_uid] = code
+
+    if not script_skills:
+        return None, False
+
+    from pydantic_ai import Tool
+    from pydantic_ai.toolsets import FunctionToolset
+
+    def _resolve_spec(skill_key: str) -> dict[str, Any] | None:
+        key = str(skill_key or "").strip()
+        if not key:
+            return None
+        if key in script_skills:
+            return script_skills[key]
+        mapped_code = uid_to_code.get(key)
+        return script_skills.get(mapped_code) if mapped_code else None
+
+    def _skill_requires_approval(skill_key: str) -> bool:
+        if approval_policy == ApprovalPolicy.NEVER:
+            return False
+        if approval_policy == ApprovalPolicy.ALWAYS:
+            return True
+        spec = _resolve_spec(skill_key)
+        return bool(spec["scripts_require_approval"]) if spec else True
+
+    async def run_skill_script(
+        skill_code: str,
+        script_path: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> str:
+        """在隔离沙箱中执行指定技能包 scripts/ 下的 Python (.py) 或 Shell (.sh) 脚本。"""
+        spec = _resolve_spec(skill_code)
+        if not spec:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"未找到包含可执行脚本的技能: {skill_code}",
+                    "available_skills": list(script_skills.keys()),
+                },
+                ensure_ascii=False,
+            )
+        clean_path = str(script_path or "").strip()
+        if clean_path not in spec["scripts"]:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"脚本 {script_path} 不在技能 {spec['code']} 的可执行脚本白名单中",
+                    "available_scripts": sorted(spec["scripts"]),
+                },
+                ensure_ascii=False,
+            )
+        pkg_dir = resolve_skill_package_dir(spec["package_uri"])
+        if not pkg_dir:
+            return json.dumps({"ok": False, "error": "技能包落盘目录不存在"}, ensure_ascii=False)
+        file_info = read_skill_package_file(spec["package_uri"], spec["manifest"], clean_path)
+        exec_type = ToolExecutionType.PYTHON_SCRIPT if clean_path.lower().endswith(".py") else ToolExecutionType.SHELL_SCRIPT
+        res = await execute_script_tool(
+            execution_type=exec_type,
+            script_content=file_info["content"],
+            arguments=arguments or {},
+            timeout_seconds=60,
+            skill_dir=pkg_dir,
+            script_rel_path=clean_path,
+        )
+        return json.dumps(
+            {
+                "ok": res.ok,
+                "skill_code": spec["code"],
+                "script_path": clean_path,
+                "sandbox_mode": res.sandbox_mode,
+                "exit_code": res.exit_code,
+                "duration_ms": res.duration_ms,
+                "timed_out": res.timed_out,
+                "stdout": res.stdout,
+                "stderr": res.stderr,
+                "error": res.error_message,
+            },
+            ensure_ascii=False,
+        )
+
+    script_hints: list[str] = []
+    for sk_code, spec in script_skills.items():
+        yp_scripts = spec.get("ypoint_scripts") or {}
+        for sp in sorted(spec["scripts"]):
+            meta = yp_scripts.get(sp) if isinstance(yp_scripts, dict) else None
+            if isinstance(meta, dict) and meta.get("description"):
+                schema_hint = ""
+                if isinstance(meta.get("input_schema"), dict):
+                    req = meta["input_schema"].get("required") or []
+                    if req:
+                        schema_hint = f"（必填参数: {', '.join(str(x) for x in req)}）"
+                script_hints.append(f"{sk_code}:{sp} - {meta['description']}{schema_hint}")
+    extra_hint = f" 可用脚本说明: {'; '.join(script_hints[:6])}" if script_hints else ""
+
+    toolset: Any = FunctionToolset(id="skill_package_scripts")
+    toolset.add_tool(
+        Tool.from_schema(
+            function=run_skill_script,
+            name="run_skill_script",
+            description=(
+                "在隔离沙箱中执行指定技能包 scripts/ 目录下的 .py 或 .sh 脚本；"
+                "运行时自动定位至技能包目录（支持 __file__ 相对路径与环境变量 YP_SKILL_DIR）。"
+                f"{extra_hint}"
+            ),
+            json_schema={
+                "type": "object",
+                "properties": {
+                    "skill_code": {"type": "string", "description": "技能编码或 skill_uid（如 construction-plan-review）"},
+                    "script_path": {"type": "string", "description": "包内脚本相对路径（如 scripts/check_report.py）"},
+                    "arguments": {"type": "object", "description": "传给脚本 stdin JSON 的参数对象（可选）"},
+                },
+                "required": ["skill_code", "script_path"],
+            },
+            takes_ctx=False,
+        )
+    )
+    has_any_approval = any(_skill_requires_approval(code) for code in script_skills)
+    if has_any_approval:
+        toolset = toolset.approval_required(
+            lambda _ctx, _td, tool_args: _skill_requires_approval(str((tool_args or {}).get("skill_code") or ""))
+        )
+    return toolset, has_any_approval
+
+
 async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
     """按运行快照现场解密凭据并装配外部 MCP Toolset 与自定义 HTTP Toolset 条目。"""
     toolset_entries: list[dict[str, Any]] = []
@@ -565,6 +729,24 @@ async def assemble_runtime_external_toolsets(snapshot: dict[str, Any]) -> tuple[
         for name in custom_names:
             tool_source_map[name] = ToolSourceType.CUSTOM_TOOL
 
+    skill_specs = snapshot.get("skills") or []
+    skill_script_toolset, has_skill_script_approval = build_skill_scripts_toolset(
+        skill_specs,
+        approval_policy=approval_policy,
+    )
+    if skill_script_toolset is not None:
+        toolset_entries.append(
+            {
+                "kind": "skill_scripts",
+                "mcp_uid": None,
+                "name": "skill_package_scripts",
+                "code": "skill_package_scripts",
+                "toolset": skill_script_toolset,
+                "has_approval_tools": has_skill_script_approval,
+            }
+        )
+        tool_source_map["run_skill_script"] = ToolSourceType.SKILL
+
     return toolset_entries, tool_source_map, warnings
 
 
@@ -619,7 +801,7 @@ def resolve_tool_source(tool_name: str, tool_source_map: dict[str, str]) -> str:
     """根据工具名称与运行时来源映射表判定审计记录的 tool_source。"""
     if tool_name in tool_source_map:
         return tool_source_map[tool_name]
-    if tool_name == "load_skill":
+    if tool_name in {"load_skill", "read_skill_file", "run_skill_script", "render_skill_document"}:
         return ToolSourceType.SKILL
     if tool_name == "search_knowledge_base":
         return ToolSourceType.KNOWLEDGE_BASE

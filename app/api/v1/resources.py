@@ -2,13 +2,18 @@
 # @Author  : yangyuexiong
 # @File    : resources.py
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import check_admin_existence
 from app.db.session import get_db_session
 from app.models.admin import Admin
+from app.models.skills.skill_definition import SkillDefinition
 from app.schemas.resources.resource import (
     KbRetrieveIn,
     KnowledgeBaseCreateIn,
@@ -17,7 +22,7 @@ from app.schemas.resources.resource import (
     SkillUpdateIn,
 )
 from app.services.knowledge import rag_service
-from app.services.resources import resource_service
+from app.services.resources import resource_service, skill_package_service
 
 router = APIRouter(tags=["技能与知识库"])
 
@@ -32,6 +37,116 @@ async def get_skills(
 ):
     """分页返回技能注册列表（不含大体积 instructions_markdown）。"""
     return api_response(data=await resource_service.list_skills(db, q=q, page=page, page_size=page_size))
+
+
+@router.post("/skills/import/preview", summary="预解析标准技能包（.zip 或文件夹）")
+async def preview_import_skill(
+    file: UploadFile | None = File(default=None),
+    files: list[UploadFile] | None = File(default=None),
+    relative_paths: list[str] | None = Form(default=None),
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """预解析上传的 .zip 或目录文件，返回 SKILL.md 元数据、文件清单与同名冲突状态（不入库）。"""
+    if file is not None:
+        raw = await file.read()
+        entries, root_hint = skill_package_service.extract_entries_from_zip(raw, filename_hint=file.filename or "")
+    elif files:
+        entries, root_hint = await skill_package_service.extract_entries_from_uploads(files, relative_paths)
+    else:
+        raise CustomException(status_code=400, detail="请上传 .zip 技能包或选择本地技能目录", custom_code=10001)
+    data = await skill_package_service.preview_skill_package(db, entries=entries, root_hint=root_hint)
+    return api_response(data=data)
+
+
+@router.post("/skills/import", summary="导入标准技能包（.zip 或文件夹）")
+async def import_skill(
+    file: UploadFile | None = File(default=None),
+    files: list[UploadFile] | None = File(default=None),
+    relative_paths: list[str] | None = Form(default=None),
+    on_conflict: str = Form(default="fail"),
+    code_override: str | None = Form(default=None),
+    name_override: str | None = Form(default=None),
+    allow_auto_match: bool = Form(default=True),
+    scripts_require_approval: bool = Form(default=True),
+    admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """将符合 Agent Skills 标准的 .zip 或目录文件安全落盘并注册/覆盖为平台技能。"""
+    if file is not None:
+        raw = await file.read()
+        entries, root_hint = skill_package_service.extract_entries_from_zip(raw, filename_hint=file.filename or "")
+    elif files:
+        entries, root_hint = await skill_package_service.extract_entries_from_uploads(files, relative_paths)
+    else:
+        raise CustomException(status_code=400, detail="请上传 .zip 技能包或选择本地技能目录", custom_code=10001)
+    item = await skill_package_service.import_skill_package(
+        db,
+        owner_id=admin.id,
+        entries=entries,
+        root_hint=root_hint,
+        on_conflict=on_conflict,
+        code_override=code_override,
+        name_override=name_override,
+        allow_auto_match=allow_auto_match,
+        scripts_require_approval=scripts_require_approval,
+    )
+    return api_response(http_code=201, code=201, data=resource_service._serialize_skill(item, include_instructions=True))
+
+
+@router.get("/skills/{skill_uid}/export", summary="按业界标准导出技能 .zip 包")
+async def export_skill(
+    skill_uid: str,
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """导出标准 Agent Skills 目录结构（SKILL.md + references + scripts + assets）的 .zip 压缩包。"""
+    filename, zip_bytes = await skill_package_service.export_skill_package_zip(db, skill_uid)
+    encoded = quote(filename)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{encoded}"},
+    )
+
+
+@router.get("/skills/{skill_uid}/files/content", summary="预览技能包内文本文件")
+async def get_skill_file_content(
+    skill_uid: str,
+    path: str = Query(..., description="技能包内相对路径，例如 references/sla-policy.md"),
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """读取指定技能包内单个文件的内容（文本截断 64 KB；二进制文件返回元信息）。"""
+    item = (
+        await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))
+    ).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
+    data = skill_package_service.read_skill_package_file(item.package_uri, item.package_manifest_json, path)
+    return api_response(data=data)
+
+
+@router.get("/skills/{skill_uid}/files/download", summary="下载技能包内指定文件")
+async def download_skill_file(
+    skill_uid: str,
+    path: str = Query(..., description="技能包内相对路径，例如 assets/templates/management.docx"),
+    _admin: Admin = Depends(check_admin_existence),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """下载指定技能包内的原始文件（支持二进制模板如 .docx / .xlsx）。"""
+    item = (
+        await db.execute(select(SkillDefinition).where(SkillDefinition.skill_uid == skill_uid, SkillDefinition.is_deleted == 0))
+    ).scalars().first()
+    if not item:
+        raise CustomException(status_code=404, detail="技能不存在", custom_code=10002)
+    filename, mime_type, content = skill_package_service.read_skill_package_file_bytes(item.package_uri, path)
+    encoded = quote(filename)
+    return Response(
+        content=content,
+        media_type=mime_type,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+    )
 
 
 @router.get("/skills/{skill_uid}", summary="查询技能详情")

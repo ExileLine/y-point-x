@@ -97,7 +97,7 @@ async def list_tools(
                 ToolDefinition.description.ilike(pat),
             )
         )
-    stmt = stmt.order_by(ToolDefinition.id.asc())
+    stmt = stmt.order_by(ToolDefinition.create_time.desc(), ToolDefinition.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     return build_page_result([_serialize_tool(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 
@@ -271,7 +271,7 @@ async def list_mcp_servers(
                 McpServer.description.ilike(pat),
             )
         )
-    stmt = stmt.order_by(McpServer.id.asc())
+    stmt = stmt.order_by(McpServer.create_time.desc(), McpServer.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     return build_page_result([_serialize_mcp(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 

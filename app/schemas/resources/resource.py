@@ -2,6 +2,8 @@
 # @Author  : yangyuexiong
 # @File    : resource.py
 
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.enums import KnowledgeBaseState, KnowledgeRetrievalMode, SkillState
@@ -18,6 +20,7 @@ class SkillCreateIn(BaseModel):
     allow_auto_match: bool = Field(default=True, description="是否允许对话自动匹配", examples=[True])
     is_enabled: bool = Field(default=True, description="是否启用", examples=[True])
     instructions_markdown: str | None = Field(default=None, description="技能指令正文", examples=["优先检查全表扫描。"])
+    scripts_require_approval: bool = Field(default=True, description="技能包脚本是否默认需人工审批", examples=[True])
     tags_json: list[str] = Field(default_factory=list, description="标签", examples=[["数据库"]])
 
 
@@ -31,6 +34,7 @@ class SkillUpdateIn(BaseModel):
     allow_auto_match: bool | None = Field(default=None, description="是否允许对话自动匹配", examples=[True])
     is_enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
     instructions_markdown: str | None = Field(default=None, description="技能指令正文", examples=[None])
+    scripts_require_approval: bool | None = Field(default=None, description="技能包脚本是否默认需人工审批", examples=[True])
     tags_json: list[str] | None = Field(default=None, description="标签", examples=[["数据库"]])
 
 
@@ -48,6 +52,9 @@ class SkillOut(BaseModel):
     allow_auto_match: bool = Field(default=True, description="是否允许对话自动匹配", examples=[True])
     is_enabled: bool = Field(description="是否启用", examples=[True])
     instructions_markdown: str | None = Field(default=None, description="指令正文", examples=[None])
+    package_uri: str | None = Field(default=None, description="技能包存储路径", examples=[None])
+    package_manifest_json: list[dict[str, Any]] = Field(default_factory=list, description="技能包文件清单", examples=[[]])
+    scripts_require_approval: bool = Field(default=True, description="技能包脚本是否默认需人工审批", examples=[True])
     tags_json: list[str] = Field(default_factory=list, description="标签", examples=[[]])
 
 

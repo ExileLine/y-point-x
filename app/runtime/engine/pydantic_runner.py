@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import re
 import time
 from contextlib import AsyncExitStack
 from typing import Any
@@ -39,6 +40,11 @@ from app.models.sessions.attachment import Attachment
 from app.models.sessions.session_message import SessionMessage
 from app.services.attachments.attachment_service import read_attachment_bytes
 from app.services.knowledge import rag_service
+from app.services.resources.skill_package_service import (
+    load_skill_ypoint_config,
+    read_skill_package_file,
+    render_skill_docx_template,
+)
 from app.runtime.engine.agent_factory import (
     build_pydantic_ai_model,
     close_pydantic_ai_model,
@@ -50,7 +56,7 @@ from app.runtime.engine.subagent_matcher import load_available_subagents, match_
 from app.runtime.events import ag_ui_mapper
 from app.runtime.events.event_bus import run_event_bus
 from app.runtime.executor.run_executor import run_executor
-from app.runtime.harness.artifact_toolset import create_run_artifact
+from app.runtime.harness.artifact_toolset import create_binary_run_artifact, create_run_artifact
 from app.runtime.harness.external_toolsets import (
     assemble_runtime_external_toolsets,
     enter_external_toolsets,
@@ -1335,10 +1341,20 @@ async def _execute_real_pydantic_ai(
     enable_deferred_approval = (not is_subagent) and (
         bool(resume_entries) or any(bool(e.get("has_approval_tools")) for e in external_toolset_entries)
     )
-    on_demand_skills_map = {
+    all_skills_map = {
         str(s["code"]): s
         for s in (snapshot.get("skills") or [])
-        if s.get("code") and s.get("load_mode") != "always_inject"
+        if s.get("code")
+    }
+    on_demand_skills_map = {
+        code: s
+        for code, s in all_skills_map.items()
+        if s.get("load_mode") != "always_inject"
+    }
+    package_skills_map = {
+        code: s
+        for code, s in all_skills_map.items()
+        if s.get("package_uri") and (s.get("package_manifest") or [])
     }
     bound_kbs = [kb for kb in (snapshot.get("knowledge_bases") or []) if kb.get("kb_uid")]
 
@@ -1372,25 +1388,141 @@ async def _execute_real_pydantic_ai(
             @ag.tool_plain
             async def load_skill(skill_code: str) -> str:
                 """按技能编码按需加载完整技能指南（Markdown）。"""
-                sk = on_demand_skills_map.get(skill_code)
+                sk = all_skills_map.get(skill_code)
                 if not sk:
                     return json.dumps(
                         {
                             "ok": False,
                             "error": f"未找到技能 {skill_code}",
-                            "available_skills": list(on_demand_skills_map.keys()),
+                            "available_skills": list(all_skills_map.keys()),
                         },
                         ensure_ascii=False,
                     )
-                return json.dumps(
-                    {
-                        "ok": True,
-                        "code": sk["code"],
-                        "name": sk.get("name") or sk["code"],
-                        "instructions_markdown": sk.get("instructions_markdown") or "",
-                    },
-                    ensure_ascii=False,
+                manifest = sk.get("package_manifest") or []
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "skill_uid": sk.get("skill_uid") or "",
+                    "code": sk["code"],
+                    "name": sk.get("name") or sk["code"],
+                    "instructions_markdown": sk.get("instructions_markdown") or "",
+                }
+                if manifest:
+                    payload["package_files"] = [
+                        {
+                            "path": m.get("path"),
+                            "category": m.get("category"),
+                            "size_bytes": m.get("size_bytes", 0),
+                            "is_binary": bool(m.get("is_binary", False)),
+                        }
+                        for m in manifest
+                    ]
+                    yp_cfg = load_skill_ypoint_config(sk.get("package_uri"))
+                    if yp_cfg.get("templates") or yp_cfg.get("scripts"):
+                        payload["ypoint_config"] = yp_cfg
+                    payload["runtime_tool_mapping"] = {
+                        "read_file": f"read_skill_file(skill_code='{sk['code']}', relative_path='<包内相对路径>')",
+                        "run_script": f"run_skill_script(skill_code='{sk['code']}', script_path='<scripts/...>', arguments={{...}})",
+                        "render_document": (
+                            f"render_skill_document(skill_id='{sk.get('skill_uid') or sk['code']}', "
+                            "template_path='<assets/templates/...>', fields={...}, filename='<输出文件名.docx>')"
+                        ),
+                        "note": "支持传 skill_code 或 skill_uid；路径必须使用包内相对路径（如 references/...、scripts/...、assets/...）",
+                    }
+                return json.dumps(payload, ensure_ascii=False)
+
+        if package_skills_map:
+
+            @ag.tool_plain
+            async def read_skill_file(skill_code: str, relative_path: str) -> str:
+                """按需读取技能包内的参考文档、JSON Schema、示例数据或脚本源码（不适用于二进制模板）。"""
+                sk = package_skills_map.get(skill_code) or next(
+                    (v for v in package_skills_map.values() if v.get("skill_uid") == skill_code),
+                    None,
                 )
+                if not sk:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"未找到含包文件的技能 {skill_code}",
+                            "available_skills": list(package_skills_map.keys()),
+                        },
+                        ensure_ascii=False,
+                    )
+                try:
+                    info = read_skill_package_file(sk.get("package_uri"), sk.get("package_manifest"), relative_path)
+                    return json.dumps({"ok": True, "skill_code": sk["code"], **info}, ensure_ascii=False)
+                except Exception as exc:
+                    return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+            docx_template_skills = {
+                code: s
+                for code, s in package_skills_map.items()
+                if any(str(m.get("path") or "").lower().endswith(".docx") for m in (s.get("package_manifest") or []))
+            }
+            if docx_template_skills:
+
+                @ag.tool_plain
+                async def render_skill_document(
+                    skill_id: str,
+                    template_path: str,
+                    fields: dict[str, Any],
+                    filename: str,
+                ) -> str:
+                    """将结构化字段渲染进技能包内的 .docx Word 模板，并保存为对话可下载产物文件。"""
+                    target_key = str(skill_id or "").strip()
+                    sk = docx_template_skills.get(target_key) or next(
+                        (v for v in docx_template_skills.values() if v.get("skill_uid") == target_key),
+                        None,
+                    )
+                    if not sk:
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "error": f"未找到包含 .docx 模板的技能: {skill_id}",
+                                "available_skills": [
+                                    {"code": v["code"], "skill_uid": v.get("skill_uid")} for v in docx_template_skills.values()
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(filename or "report.docx")).strip() or "report.docx"
+                    if not safe_name.lower().endswith(".docx"):
+                        safe_name = f"{safe_name}.docx"
+                    try:
+                        docx_bytes = render_skill_docx_template(
+                            package_uri=sk.get("package_uri"),
+                            template_path=template_path,
+                            fields=fields,
+                        )
+                        art = await create_binary_run_artifact(
+                            session_uid=session_uid,
+                            root_run_uid=root_run_uid,
+                            run_uid=run_uid,
+                            name=safe_name,
+                            raw_bytes=docx_bytes,
+                            kind=ArtifactKind.FILE,
+                            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            metadata={
+                                "skill_code": sk["code"],
+                                "skill_uid": sk.get("skill_uid"),
+                                "template_path": template_path,
+                            },
+                        )
+                        artifact_uids.append(art["artifact_uid"])
+                        created_artifacts_meta.append(art)
+                        return json.dumps(
+                            {
+                                "ok": True,
+                                "artifact_uid": art["artifact_uid"],
+                                "name": art["name"],
+                                "size_bytes": art["size_bytes"],
+                                "download_url": f"/api/v1/artifacts/{art['artifact_uid']}/download",
+                            },
+                            ensure_ascii=False,
+                        )
+                    except Exception as exc:
+                        detail = getattr(exc, "detail", str(exc))
+                        return json.dumps({"ok": False, "error": str(detail)}, ensure_ascii=False)
 
         if bound_kbs:
 

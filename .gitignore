@@ -235,6 +235,7 @@ __marimo__/
 *.sqlite3-wal
 
 # Frontend (defense-in-depth alongside web/.gitignore)
+.pnpm-store/
 web/node_modules/
 web/dist/
 web/.vite/

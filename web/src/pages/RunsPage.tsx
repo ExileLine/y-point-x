@@ -1,9 +1,10 @@
 import { App as AntdApp, Button, Drawer, Input, Select, Space, Table, Tag } from "antd";
-import { ExternalLink, Eye } from "lucide-react";
+import { ExternalLink, Eye, FileText } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { ApiError, request, type PaginatedResult, type RunSummaryItem } from "../api";
+import { ApiError, request, type ArtifactMeta, type PaginatedResult, type RunSummaryItem } from "../api";
+import { ArtifactPreviewDrawer } from "../components/ArtifactPreviewDrawer";
 import { StatusBadge } from "../components/StatusBadge";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
@@ -19,7 +20,7 @@ interface RunTreeData {
     state: string;
     duration_ms: number | null;
   }>;
-  artifacts: Array<{ artifact_uid: string; run_uid: string; name: string; kind: string; size_bytes: number }>;
+  artifacts: ArtifactMeta[];
 }
 
 export default function RunsPage() {
@@ -43,6 +44,7 @@ export default function RunsPage() {
   }, [appliedQuery, debouncedSearch]);
   const [loading, setLoading] = useState(true);
   const [tree, setTree] = useState<RunTreeData | null>(null);
+  const [previewArt, setPreviewArt] = useState<ArtifactMeta | null>(null);
 
   const loadRuns = useCallback(async () => {
     setLoading(true);
@@ -238,9 +240,42 @@ export default function RunsPage() {
                   </div>
                 ))}
               </div>
+
+              {tree.artifacts.length > 0 ? (
+                <div>
+                  <div style={{ fontWeight: 500, marginBottom: 8 }}>关联产物（{tree.artifacts.length}）</div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {tree.artifacts.map((art) => (
+                      <div
+                        key={art.artifact_uid}
+                        className="yp-plan-row"
+                        style={{
+                          padding: "8px 10px",
+                          border: "1px solid var(--yp-color-border)",
+                          borderRadius: "var(--yp-radius-md)",
+                          background: "var(--yp-color-surface-muted)",
+                        }}
+                      >
+                        <Space size={8} style={{ minWidth: 0 }}>
+                          <FileText size={14} style={{ flexShrink: 0, color: "var(--yp-color-text-muted)" }} />
+                          <span className="yp-mono" style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis" }}>
+                            {art.name}
+                          </span>
+                          <Tag style={{ marginInlineEnd: 0, fontSize: 10 }}>{art.kind}</Tag>
+                        </Space>
+                        <Button type="link" size="small" icon={<Eye size={13} />} onClick={() => setPreviewArt(art)}>
+                          预览
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
         </Drawer>
+
+        <ArtifactPreviewDrawer artifact={previewArt} onClose={() => setPreviewArt(null)} />
       </div>
     </div>
   );

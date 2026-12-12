@@ -540,6 +540,7 @@ body,
 .yp-session-item.active {
   background-color: var(--yp-color-brand-soft);
   border-color: var(--yp-color-chat-user-border);
+  box-shadow: inset 3px 0 0 var(--yp-color-brand);
   color: var(--yp-color-brand);
   font-weight: 500;
 }
@@ -1481,15 +1482,15 @@ body,
 }
 
 .yp-plus-menu-side {
-  width: 240px;
+  width: 268px;
   margin-left: 8px;
   padding-left: 10px;
   border-left: var(--yp-border-width) solid var(--yp-color-border-subtle);
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 260px;
-  overflow-y: auto;
+  max-height: 320px;
+  overflow: hidden;
 }
 
 .yp-plus-side-title {
@@ -1501,12 +1502,36 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.yp-plus-side-search {
+  flex-shrink: 0;
 }
 
 .yp-plus-side-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--yp-color-border-strong) transparent;
+}
+
+.yp-plus-side-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.yp-plus-side-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.yp-plus-side-list::-webkit-scrollbar-thumb {
+  background-color: var(--yp-color-border-strong);
+  border-radius: 999px;
 }
 
 .yp-msg-actions {

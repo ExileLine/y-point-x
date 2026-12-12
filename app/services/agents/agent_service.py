@@ -103,7 +103,7 @@ async def list_agents(
                 AgentProfile.description.ilike(pat),
             )
         )
-    stmt = stmt.order_by(AgentProfile.is_default.desc(), AgentProfile.id.asc())
+    stmt = stmt.order_by(AgentProfile.is_default.desc(), AgentProfile.create_time.desc(), AgentProfile.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     return build_page_result(
         [_serialize_agent(r, include_prompt=False) for r in rows],
@@ -546,6 +546,9 @@ async def build_agent_config_snapshot(
                     "load_mode": sb.load_mode,
                     "description": skill.description or "",
                     "instructions_markdown": skill.instructions_markdown,
+                    "package_uri": skill.package_uri,
+                    "package_manifest": list(skill.package_manifest_json or []),
+                    "scripts_require_approval": bool(skill.scripts_require_approval),
                     "tags": list(skill.tags_json or []),
                 }
             )

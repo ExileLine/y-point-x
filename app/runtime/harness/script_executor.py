@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -168,6 +169,8 @@ class SubprocessScriptExecutor:
         arguments: dict[str, Any],
         timeout_seconds: int = 30,
         allowed_env: dict[str, Any] | None = None,
+        skill_dir: Path | None = None,
+        script_rel_path: str | None = None,
     ) -> ScriptExecResult:
         started = time.perf_counter()
         if not script_content or not script_content.strip():
@@ -199,12 +202,36 @@ class SubprocessScriptExecutor:
 
         with tempfile.TemporaryDirectory(prefix="yp_tool_") as tmpdir:
             ext = ".py" if is_python else ".sh"
+            clean_env = _build_clean_env(workdir=tmpdir, arguments=arguments, allowed_env=allowed_env)
+            exec_cwd = tmpdir
             script_path = Path(tmpdir) / f"tool_script{ext}"
-            script_path.write_text(script_content, encoding="utf-8")
-            os.chmod(script_path, 0o700)
+
+            if skill_dir is not None and skill_dir.is_dir():
+                skill_copy = (Path(tmpdir) / "skill").resolve()
+                shutil.copytree(skill_dir, skill_copy)
+                clean_env["YP_SKILL_DIR"] = str(skill_copy)
+                clean_env["YP_WORK_DIR"] = tmpdir
+                exec_cwd = str(skill_copy)
+                if script_rel_path:
+                    candidate = (skill_copy / script_rel_path.lstrip("/")).resolve()
+                    try:
+                        candidate.relative_to(skill_copy)
+                    except ValueError:
+                        candidate = script_path
+                    if candidate.is_file():
+                        script_path = candidate
+                        os.chmod(script_path, 0o700)
+                    else:
+                        script_path.write_text(script_content, encoding="utf-8")
+                        os.chmod(script_path, 0o700)
+                else:
+                    script_path.write_text(script_content, encoding="utf-8")
+                    os.chmod(script_path, 0o700)
+            else:
+                script_path.write_text(script_content, encoding="utf-8")
+                os.chmod(script_path, 0o700)
 
             cmd = [sys.executable, "-I", str(script_path)] if is_python else ["/bin/bash", "--noprofile", "--norc", str(script_path)]
-            clean_env = _build_clean_env(workdir=tmpdir, arguments=arguments, allowed_env=allowed_env)
 
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -212,7 +239,7 @@ class SubprocessScriptExecutor:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    cwd=tmpdir,
+                    cwd=exec_cwd,
                     env=clean_env,
                     start_new_session=True,
                     preexec_fn=_make_posix_rlimit_preexec(timeout_sec),
@@ -272,6 +299,8 @@ class OpenSandboxScriptExecutor:
         allowed_env: dict[str, Any] | None = None,
         sandbox_image: str | None = None,
         sandbox_factory: Callable[..., Any] | None = None,
+        skill_dir: Path | None = None,
+        script_rel_path: str | None = None,
     ) -> ScriptExecResult:
         started = time.perf_counter()
         if not script_content or not script_content.strip():
@@ -331,24 +360,50 @@ class OpenSandboxScriptExecutor:
                 write_entry_cls = WriteEntry
 
             is_python = execution_type == ToolExecutionType.PYTHON_SCRIPT
-            script_path = "/tmp/yp_tool.py" if is_python else "/tmp/yp_tool.sh"
+            clean_rel_script = (script_rel_path or "").strip().lstrip("/")
+            use_in_place_skill_script = bool(skill_dir is not None and skill_dir.is_dir() and clean_rel_script)
+            script_path = f"/tmp/yp_skill/{clean_rel_script}" if use_in_place_skill_script else ("/tmp/yp_tool.py" if is_python else "/tmp/yp_tool.sh")
             args_path = "/tmp/yp_args.json"
             args_json = json.dumps(arguments or {}, ensure_ascii=False)
 
+            entries: list[Any] = []
+            if not use_in_place_skill_script:
+                if write_entry_cls is not None:
+                    entries.append(write_entry_cls(path=script_path, data=script_content, mode=700))
+                else:
+                    entries.append({"path": script_path, "data": script_content, "mode": 700})
             if write_entry_cls is not None:
-                entries = [
-                    write_entry_cls(path=script_path, data=script_content, mode=700),
-                    write_entry_cls(path=args_path, data=args_json, mode=644),
-                ]
+                entries.append(write_entry_cls(path=args_path, data=args_json, mode=644))
             else:
-                entries = [
-                    {"path": script_path, "data": script_content, "mode": 700},
-                    {"path": args_path, "data": args_json, "mode": 644},
-                ]
+                entries.append({"path": args_path, "data": args_json, "mode": 644})
+
+            has_skill_dir = False
+            if skill_dir is not None and skill_dir.is_dir():
+                total_sync_bytes = 0
+                synced_count = 0
+                for fp in sorted(skill_dir.rglob("*")):
+                    if not fp.is_file():
+                        continue
+                    if synced_count >= 100:
+                        break
+                    raw_file = fp.read_bytes()
+                    if total_sync_bytes + len(raw_file) > 10 * 1024 * 1024:
+                        continue
+                    total_sync_bytes += len(raw_file)
+                    synced_count += 1
+                    remote_path = f"/tmp/yp_skill/{fp.relative_to(skill_dir).as_posix()}"
+                    if write_entry_cls is not None:
+                        entries.append(write_entry_cls(path=remote_path, data=raw_file, mode=644))
+                    else:
+                        entries.append({"path": remote_path, "data": raw_file, "mode": 644})
+                has_skill_dir = synced_count > 0
+
             await sandbox.files.write_files(entries)
 
             env_prefix_parts: list[str] = []
             env_vars = _build_arg_env_vars(arguments)
+            if has_skill_dir:
+                env_vars["YP_SKILL_DIR"] = "/tmp/yp_skill"
             if isinstance(allowed_env, dict):
                 for k, v in allowed_env.items():
                     key = str(k).strip()
@@ -359,7 +414,8 @@ class OpenSandboxScriptExecutor:
                 env_prefix_parts.append(f"{k}='{safe_v}'")
             env_prefix = " ".join(env_prefix_parts)
             base_cmd = f"python3 -I {script_path} < {args_path}" if is_python else f"bash --noprofile --norc {script_path} < {args_path}"
-            full_cmd = f"{env_prefix} {base_cmd}" if env_prefix else base_cmd
+            run_cmd = f"{env_prefix} {base_cmd}" if env_prefix else base_cmd
+            full_cmd = f"cd /tmp/yp_skill && {run_cmd}" if has_skill_dir else run_cmd
 
             execution = await asyncio.wait_for(sandbox.commands.run(full_cmd), timeout=float(timeout_sec))
 
@@ -429,6 +485,8 @@ async def execute_script_tool(
     sandbox_mode: str | None = None,
     sandbox_image: str | None = None,
     sandbox_factory: Callable[..., Any] | None = None,
+    skill_dir: Path | None = None,
+    script_rel_path: str | None = None,
 ) -> ScriptExecResult:
     """按配置分发脚本执行到 subprocess 进程隔离或 OpenSandbox 容器沙箱。"""
     conf = get_config()
@@ -442,6 +500,8 @@ async def execute_script_tool(
             allowed_env=allowed_env,
             sandbox_image=sandbox_image,
             sandbox_factory=sandbox_factory,
+            skill_dir=skill_dir,
+            script_rel_path=script_rel_path,
         )
     return await _SUBPROCESS_EXECUTOR.execute(
         execution_type=execution_type,
@@ -449,4 +509,6 @@ async def execute_script_tool(
         arguments=arguments,
         timeout_seconds=timeout_seconds,
         allowed_env=allowed_env,
+        skill_dir=skill_dir,
+        script_rel_path=script_rel_path,
     )

@@ -18,10 +18,13 @@ from app.schemas.resources.resource import (
     SkillCreateIn,
     SkillUpdateIn,
 )
+from app.services.resources.skill_package_service import summarize_package_manifest
 
 
 def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True) -> dict[str, Any]:
-    """序列化技能记录；列表态可裁剪 instructions_markdown 大字段。"""
+    """序列化技能记录；列表态可裁剪 instructions_markdown 与完整清单大字段。"""
+    manifest = list(item.package_manifest_json or [])
+    summary = summarize_package_manifest(manifest)
     data: dict[str, Any] = {
         "skill_uid": item.skill_uid,
         "code": item.code,
@@ -30,12 +33,17 @@ def _serialize_skill(item: SkillDefinition, *, include_instructions: bool = True
         "version": item.version,
         "state": item.state,
         "allow_auto_match": bool(item.allow_auto_match),
+        "scripts_require_approval": bool(item.scripts_require_approval),
         "is_enabled": item.is_enabled,
         "has_instructions": bool(item.instructions_markdown),
+        "package_uri": item.package_uri,
+        "has_package": bool(item.package_uri and manifest),
+        "package_summary": summary,
         "tags_json": item.tags_json or [],
     }
     if include_instructions:
         data["instructions_markdown"] = item.instructions_markdown
+        data["package_manifest_json"] = manifest
     return data
 
 
@@ -74,7 +82,7 @@ async def list_skills(
                 SkillDefinition.description.ilike(pat),
             )
         )
-    stmt = stmt.order_by(SkillDefinition.id.asc())
+    stmt = stmt.order_by(SkillDefinition.create_time.desc(), SkillDefinition.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     return build_page_result(
         [_serialize_skill(r, include_instructions=False) for r in rows],
@@ -106,6 +114,7 @@ async def create_skill(db: AsyncSession, payload: SkillCreateIn, owner_id: int) 
         version=payload.version,
         state=payload.state.value,
         allow_auto_match=payload.allow_auto_match,
+        scripts_require_approval=payload.scripts_require_approval,
         is_enabled=payload.is_enabled,
         instructions_markdown=payload.instructions_markdown,
         tags_json=payload.tags_json,
@@ -160,7 +169,7 @@ async def list_knowledge_bases(
                 KnowledgeBase.description.ilike(pat),
             )
         )
-    stmt = stmt.order_by(KnowledgeBase.id.asc())
+    stmt = stmt.order_by(KnowledgeBase.create_time.desc(), KnowledgeBase.id.desc())
     rows, total, safe_page, safe_size = await paginate_scalars(db, stmt, page=page, page_size=page_size)
     return build_page_result([_serialize_kb(r) for r in rows], total=total, page=safe_page, page_size=safe_size)
 

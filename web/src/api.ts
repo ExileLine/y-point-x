@@ -682,3 +682,159 @@ export interface ApiKeyItem {
 export interface ApiKeyCreateResult extends ApiKeyItem {
   api_key: string;
 }
+
+export interface SkillPackageFileItem {
+  path: string;
+  category: "skill_md" | "reference" | "script" | "asset_example" | "asset_schema" | "asset_template" | "asset" | "other" | string;
+  size_bytes: number;
+  mime_type: string;
+  is_binary: boolean;
+  sha256?: string;
+}
+
+export interface SkillPackageSummary {
+  total_files: number;
+  total_bytes: number;
+  scripts: number;
+  references: number;
+  assets: number;
+}
+
+export interface SkillPackagePreviewResult {
+  metadata: {
+    code: string;
+    name: string;
+    description: string;
+    version: string;
+    tags_json: string[];
+  };
+  manifest: SkillPackageFileItem[];
+  summary: SkillPackageSummary;
+  has_scripts: boolean;
+  conflict_exists: boolean;
+  existing_skill_uid: string | null;
+  existing_skill_name: string | null;
+}
+
+export interface SkillFileContentResult {
+  path: string;
+  category: string;
+  mime_type: string;
+  size_bytes: number;
+  is_binary: boolean;
+  truncated: boolean;
+  content: string;
+}
+
+async function triggerAuthenticatedDownload(url: string, fallbackFilename: string): Promise<void> {
+  const token = getAuthToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(url, { headers });
+  if (!resp.ok) {
+    throw new ApiError(`下载失败（HTTP ${resp.status}）`, resp.status);
+  }
+  const blob = await resp.blob();
+  const disp = resp.headers.get("Content-Disposition") || "";
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disp);
+  const asciiMatch = /filename="([^"]+)"/i.exec(disp);
+  const resolvedName = utf8Match
+    ? decodeURIComponent(utf8Match[1])
+    : asciiMatch
+      ? asciiMatch[1]
+      : fallbackFilename;
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = resolvedName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+
+export async function downloadSkillPackageZip(skillUid: string, fallbackFilename: string): Promise<void> {
+  await triggerAuthenticatedDownload(`/api/v1/skills/${skillUid}/export`, fallbackFilename);
+}
+
+export async function downloadSkillFile(skillUid: string, relPath: string): Promise<void> {
+  const name = relPath.split("/").pop() || "file";
+  await triggerAuthenticatedDownload(
+    `/api/v1/skills/${skillUid}/files/download?path=${encodeURIComponent(relPath)}`,
+    name,
+  );
+}
+
+export async function downloadArtifactFile(artifactUid: string, fallbackFilename: string): Promise<void> {
+  await triggerAuthenticatedDownload(`/api/v1/artifacts/${artifactUid}/download`, fallbackFilename);
+}
+
+export interface ArtifactDocxBlock {
+  type: "heading" | "paragraph" | "table" | string;
+  level?: number;
+  text?: string;
+  rows?: string[][];
+}
+
+export interface ArtifactPreviewSlide {
+  index: number;
+  title: string;
+  paragraphs: string[];
+  tables: string[][][];
+  notes: string;
+}
+
+export interface ArtifactPreviewSheet {
+  name: string;
+  headers: string[];
+  rows: string[][];
+  truncated: boolean;
+}
+
+export interface ArtifactPreviewResult {
+  artifact_uid: string;
+  name: string;
+  kind: string;
+  mime_type: string;
+  size_bytes: number;
+  ext: string;
+  download_url: string;
+  preview_type: "docx" | "pdf" | "pptx" | "html" | "table" | "image" | "markdown" | "code" | "text" | "unsupported" | string;
+  content?: string;
+  raw_text?: string;
+  language?: string;
+  truncated?: boolean;
+  blocks?: ArtifactDocxBlock[];
+  slide_count?: number;
+  slides?: ArtifactPreviewSlide[];
+  sheets?: ArtifactPreviewSheet[];
+  reason?: string;
+}
+
+export async function fetchArtifactPreview(artifactUid: string): Promise<ArtifactPreviewResult> {
+  return request<ArtifactPreviewResult>(`/api/v1/artifacts/${artifactUid}/preview`);
+}
+
+async function fetchAuthenticatedBlob(url: string): Promise<{ blob: Blob; contentType: string }> {
+  const token = getAuthToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(url, { headers });
+  if (!resp.ok) {
+    throw new ApiError(`获取文件内容失败（HTTP ${resp.status}）`, resp.status);
+  }
+  const blob = await resp.blob();
+  return { blob, contentType: resp.headers.get("Content-Type") || blob.type || "application/octet-stream" };
+}
+
+export async function fetchArtifactBlob(artifactUid: string): Promise<{ blob: Blob; contentType: string }> {
+  return fetchAuthenticatedBlob(`/api/v1/artifacts/${artifactUid}/download`);
+}
+
+export async function fetchSkillFileBlob(skillUid: string, relPath: string): Promise<{ blob: Blob; contentType: string }> {
+  return fetchAuthenticatedBlob(`/api/v1/skills/${skillUid}/files/download?path=${encodeURIComponent(relPath)}`);
+}
